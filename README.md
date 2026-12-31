@@ -6,7 +6,9 @@ Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — bu
 
 ## Pinned Toolchain
 
-- Blood: `0.0.29` (`#c8e66b85`, store vintage `#0a10e4f8`) — see `.blood-version`.
+- Canonical repo: `https://github.com/d351d3r/txland` (submodule `projects/txland` inside `life-os`).
+- Primary environment: VPS (`linux-x86_64`, `~/projects/life-os/projects/txland`).
+- Blood: `0.0.29` (VPS `#60aab0c7`, store vintage `#0a10e4f8`), LLVM/LLD `20.1.8` (`clang`, `wasm-ld`) — see `.blood-version`.
 
 ## Architectural Contract (Day 1)
 
@@ -39,7 +41,7 @@ Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — bu
   ```sh
   blood build txland.wasm_escrow_commit --target wasm32-unknown-unknown --emit cdylib --release --opt z -o dist/escrow_core.wasm
   ```
-  - Magic: `\0asm` v1, **5,667 bytes raw**, **2,529 bytes gzip (level 9)**
+  - Magic: `\0asm` v1, **5,741 bytes raw**, **2,505 bytes gzip (level 9)** on VPS Linux x86_64 (macOS arm64: 5,667 B / 2,529 B)
   - Exports: `txland_escrow_{init,fork,reserve,stage_outbox,commit,rollback,advance_epoch,can_commit}` (+ `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`)
 - Official Blood registry confirmed: `crypto.awslc` and `tls.awslc` available for audited TLS/crypto on live `land`.
 

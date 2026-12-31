@@ -1,0 +1,133 @@
+namespace txland
+
+test "three-agent swarm budget escrow, 3-way diff conflict, rollback, and JCS tamper check" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        store_init(100i64)?
+        let a = store_fork("agent-a", "{{SECRET_STRIPE_A}}")?
+        let b = store_fork("agent-b", "{{SECRET_STRIPE_B}}")?
+        let c = store_fork("agent-c", "{{SECRET_STRIPE_C}}")?
+
+        // A and B edit overlapping key account:1 and reserve the entire budget (60 + 40 = 100).
+        store_kv_set(a.branch_id, "account:1", "bal=40")?
+        let _ = store_stage_outbox(a.branch_id, "idem-a-1", "POST", "https://api.example/charge", "{{SECRET_STRIPE_A}}", "{\"amt\":60}", 60i64)?
+        store_kv_set(b.branch_id, "account:1", "bal=60")?
+        let _ = store_stage_outbox(b.branch_id, "idem-b-1", "POST", "https://api.example/charge", "{{SECRET_STRIPE_B}}", "{\"amt\":40}", 40i64)?
+
+        // C cannot reserve 10 because 60 + 40 + 10 > 100.
+        let c_over: Result<i64, TxError> = try {
+            store_stage_outbox(c.branch_id, "idem-c-1", "POST", "https://api.example/charge", "{{SECRET_STRIPE_C}}", "{\"amt\":10}", 10i64)?
+        }
+        assert c_over is .Err(TxError.BudgetExceeded)
+
+        // A commits (land): main_version bumps 0 -> 1, committed_budget = 60.
+        let r_a = store_commit(a.branch_id)?
+        assert r_a.main_version == 1i64
+        assert r_a.committed_budget == 60i64
+        assert r_a.outbox_count == 1i64
+
+        // B's diff detects 3-way conflict on account:1, and commit is refused (NoStaleAdmit).
+        let d_b = store_diff(b.branch_id)?
+        assert d_b.has_conflict
+        assert d_b.entries.len() == 1u64
+        assert d_b.entries[0].conflict
+        let b_commit: Result<AuditReceipt, TxError> = try {
+            store_commit(b.branch_id)?
+        }
+        assert b_commit is .Err(TxError.StaleBranch)
+
+        // B rolls back, releasing its 40 reserved budget.
+        let _ = store_rollback(b.branch_id)?
+
+        // Now C can reserve 10 and commit cleanly (60 + 10 = 70 <= 100).
+        let _ = store_stage_outbox(c.branch_id, "idem-c-1", "POST", "https://api.example/charge", "{{SECRET_STRIPE_C}}", "{\"amt\":10}", 10i64)?
+        let r_c = store_commit(c.branch_id)?
+        assert r_c.committed_budget == 70i64
+
+        // Audit chain verifies intact.
+        assert store_audit_verify()?
+        let chain = store_audit_list()?
+        assert chain.len() == 6u64 // 3 forks + A commit + B rollback + C commit
+
+        // Tampering 1 byte in canonical_jcs breaks chain verification.
+        let tampered = chain.clone()
+        tampered[2].canonical_jcs.push(" ")
+        assert !verify_receipt_chain(tampered)
+    }
+}
+
+test "zero-secret boundary rejects raw api keys in staging" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        store_init(50i64)?
+        let bad_fork: Result<BranchInfo, TxError> = try {
+            store_fork("leak-test", "sk_live_12345")?
+        }
+        assert bad_fork is .Err(TxError.InvalidSecretRef)
+        let ok = store_fork("ok-branch", "{{SECRET_VALID}}")?
+        let bad_outbox: Result<i64, TxError> = try {
+            store_stage_outbox(ok.branch_id, "idem-leak", "POST", "https://api.example/x", "Bearer abc123", "{}", 1i64)?
+        }
+        assert bad_outbox is .Err(TxError.InvalidSecretRef)
+    }
+}
+
+test "advance_epoch invalidates open branch lease" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        store_init(50i64)?
+        let b = store_fork("epoch-branch", "{{SECRET_OK}}")?
+        store_kv_set(b.branch_id, "k", "v")?
+        let ep = store_advance_epoch()?
+        assert ep == 1i64
+        let d = store_diff(b.branch_id)?
+        assert d.stale_epoch
+        assert d.has_conflict
+        let res: Result<AuditReceipt, TxError> = try {
+            store_commit(b.branch_id)?
+        }
+        assert res is .Err(TxError.StaleBranch)
+    }
+}
+
+test "mcp gateway end-to-end session over JSON-RPC" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        store_init(100i64)?
+        let gw = Gateway.new()?
+
+        // Handshake
+        let init_replies = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"txland-test\",\"version\":\"1.0\"}}}")
+        assert init_replies.len() == 1u64
+        assert init_replies[0].contains("\"txland\"")
+        let _ = gw.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+        // tools/list returns all 9 tools
+        let list_replies = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert list_replies.len() == 1u64
+        assert list_replies[0].contains("txland_fork")
+        assert list_replies[0].contains("txland_stage_outbox")
+        assert list_replies[0].contains("txland_commit")
+        assert list_replies[0].contains("txland_audit_verify")
+
+        // fork -> kv_set -> kv_get -> stage_outbox -> diff -> commit -> audit_verify
+        let r_fork = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_fork\",\"arguments\":{\"name\":\"mcp-agent\",\"secret_ref\":\"{{SECRET_MCP}}\"}}}")
+        assert r_fork.len() == 1u64
+        assert r_fork[0].contains("\\\"branch_id\\\":1")
+
+        let r_set = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_kv_set\",\"arguments\":{\"branch_id\":1,\"key\":\"order:42\",\"value\":\"paid\"}}}")
+        assert r_set[0].contains("\\\"ok\\\":true")
+
+        let r_get = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_kv_get\",\"arguments\":{\"branch_id\":1,\"key\":\"order:42\"}}}")
+        assert r_get[0].contains("paid")
+
+        let r_out = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_stage_outbox\",\"arguments\":{\"branch_id\":1,\"idempotency_key\":\"mcp-idem-1\",\"method\":\"POST\",\"target_url\":\"https://api.example/notify\",\"secret_ref\":\"{{SECRET_MCP}}\",\"cost\":15}}}")
+        assert r_out[0].contains("staged")
+
+        let r_diff = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_diff\",\"arguments\":{\"branch_id\":1}}}")
+        assert r_diff[0].contains("\\\"has_conflict\\\":false")
+        assert r_diff[0].contains("\\\"outbox_count\\\":1")
+
+        let r_commit = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_commit\",\"arguments\":{\"branch_id\":1}}}")
+        assert r_commit[0].contains("\\\"committed\\\":true")
+
+        let r_verify = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_audit_verify\",\"arguments\":{}}}")
+        assert r_verify[0].contains("\\\"valid\\\":true")
+    }
+}

@@ -1,0 +1,257 @@
+namespace txland
+
+// MCP gateway exposing txland's MVCC staging, BudgetEscrow, Credential-Free Outbox,
+// and RFC 8785 JCS audit log as 9 standard MCP tools over mcp.Session.
+// All untrusted tool arguments are extracted into std.SecureMap<str, str> (SipHash-keyed).
+
+priv fn parse_args_secure(raw: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError, std.json.Bad } {
+    let m: std.SecureMap<str, str> = std.SecureMap.new()?
+    let c = std.json.Cursor.new(raw)
+    if c.kind()? != .Object { return m }
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let val_str = match f.value.kind()? {
+            .Str => f.value.as_str()?,
+            .Number => {
+                let rb = f.value.raw()?
+                std.text.from_utf8_slice(rb) catch { std.Malformed { .. } => "" }
+            },
+            .Bool => if f.value.as_bool()? { "true" } else { "false" },
+            .Null => "",
+            _ => {
+                let rb = f.value.raw()?
+                std.text.from_utf8_slice(rb) catch { std.Malformed { .. } => "" }
+            },
+        }
+        let k = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => continue }
+        m.insert(k, val_str)
+    }
+    m
+}
+
+priv fn req_str(args: std.SecureMap<str, str>, key: str) -> str fails { TxError } {
+    match args.get_cloned_str(key) {
+        .Some(v) => v,
+        .None => fail TxError.SqlFailed("missing argument: $key"),
+    }
+}
+
+priv fn opt_str(args: std.SecureMap<str, str>, key: str, fallback: str) -> str {
+    args.get_cloned_str(key) ?? fallback.clone()
+}
+
+priv fn req_i64(args: std.SecureMap<str, str>, key: str) -> i64 fails { TxError } {
+    let raw = req_str(args, key)?
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => fail TxError.SqlFailed("invalid integer for $key"),
+        std.Overflow { .. } => fail TxError.SqlFailed("integer overflow for $key"),
+    }
+}
+
+priv fn opt_i64(args: std.SecureMap<str, str>, key: str, fallback: i64) -> i64 {
+    match args.get_cloned_str(key) {
+        .Some(raw) => std.num.parse_i64(raw) catch { _ => fallback },
+        .None => fallback,
+    }
+}
+
+priv fn schema_or_empty(raw: str) -> mcp.Schema {
+    mcp.Schema.parse(raw) catch { _ => mcp.Schema.empty_object() }
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "txland_fork",
+            "Fork an isolated MVCC staging branch bound to a surrogate secret descriptor ({{SECRET_REF}}).",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"secret_ref\":{\"type\":\"string\"}},\"required\":[\"name\",\"secret_ref\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_kv_get",
+            "Read a key inside a staging branch (read-your-writes + OCC read-set tracking).",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"}},\"required\":[\"branch_id\",\"key\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_kv_set",
+            "Stage a KV write inside a branch without mutating main.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"branch_id\",\"key\",\"value\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_kv_delete",
+            "Stage a KV delete inside a branch without mutating main.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"}},\"required\":[\"branch_id\",\"key\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_stage_outbox",
+            "Stage a Credential-Free external API action in the branch outbox with BudgetEscrow reservation.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"},\"idempotency_key\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"target_url\":{\"type\":\"string\"},\"secret_ref\":{\"type\":\"string\"},\"payload_json\":{\"type\":\"string\"},\"cost\":{\"type\":\"integer\"}},\"required\":[\"branch_id\",\"idempotency_key\",\"method\",\"target_url\",\"secret_ref\",\"cost\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_diff",
+            "Inspect the 3-way KV diff, staged outbox actions, budget reserve, and OCC/epoch conflicts for a branch.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"}},\"required\":[\"branch_id\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_commit",
+            "Atomically land a conflict-free branch into main, committing outbox actions and writing an RFC 8785 JCS SHA-256 receipt.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"}},\"required\":[\"branch_id\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_rollback",
+            "Roll back an open branch, discard staged mutations, release reserved budget, and record a receipt.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{\"branch_id\":{\"type\":\"integer\"}},\"required\":[\"branch_id\"]}"),
+        ),
+        mcp.Tool.new(
+            "txland_audit_verify",
+            "Verify the entire RFC 8785 JCS + SHA-256 audit receipt hash chain.",
+            schema_or_empty("{\"type\":\"object\",\"properties\":{}}"),
+        ),
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
+}
+
+priv fn format_diff_json(d: BranchDiff) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"branch_id\":")
+    out.push_i64(d.branch_id)
+    out.push_str(",\"base_version\":")
+    out.push_i64(d.base_version)
+    out.push_str(",\"current_main_version\":")
+    out.push_i64(d.current_main_version)
+    out.push_str(",\"lease_epoch\":")
+    out.push_i64(d.lease_epoch)
+    out.push_str(",\"current_epoch\":")
+    out.push_i64(d.current_epoch)
+    out.push_str(",\"stale_epoch\":")
+    out.push_str(if d.stale_epoch { "true" } else { "false" })
+    out.push_str(",\"reserved_budget\":")
+    out.push_i64(d.reserved_budget)
+    out.push_str(",\"has_conflict\":")
+    out.push_str(if d.has_conflict { "true" } else { "false" })
+    out.push_str(",\"entries\":[")
+    let en = d.entries.len()
+    for i in 0..en {
+        if i > 0u64 { out.push_byte(',') }
+        let e = d.entries[i].clone()
+        out.push_str("{\"key\":")
+        out.push_str(escape_jcs_str(e.key))
+        out.push_str(",\"op\":")
+        out.push_str(escape_jcs_str(e.op))
+        out.push_str(",\"staged_value\":")
+        out.push_str(escape_jcs_str(e.staged_value))
+        out.push_str(",\"conflict\":")
+        out.push_str(if e.conflict { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],\"outbox_count\":")
+    out.push_u64(d.outbox.len())
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let args = parse_args_secure(call.arguments_raw) catch {
+        _ => return mcp.Tool.Result.error("invalid JSON arguments")
+    }
+    let res: Result<str, TxError> = try {
+        match call.name {
+            "txland_fork" => {
+                let name = req_str(args, "name")?
+                let sref = req_str(args, "secret_ref")?
+                let info = store_fork(name, sref)?
+                "{\"branch_id\":${info.branch_id},\"base_version\":${info.base_version},\"lease_epoch\":${info.lease_epoch}}"
+            },
+            "txland_kv_get" => {
+                let bid = req_i64(args, "branch_id")?
+                let key = req_str(args, "key")?
+                match store_kv_get(bid, key)? {
+                    .Some(v) => "{\"found\":true,\"value\":${escape_jcs_str(v)}}",
+                    .None => "{\"found\":false,\"value\":null}",
+                }
+            },
+            "txland_kv_set" => {
+                let bid = req_i64(args, "branch_id")?
+                let key = req_str(args, "key")?
+                let val = req_str(args, "value")?
+                store_kv_set(bid, key, val)?
+                "{\"ok\":true}"
+            },
+            "txland_kv_delete" => {
+                let bid = req_i64(args, "branch_id")?
+                let key = req_str(args, "key")?
+                store_kv_delete(bid, key)?
+                "{\"ok\":true}"
+            },
+            "txland_stage_outbox" => {
+                let bid = req_i64(args, "branch_id")?
+                let ikey = req_str(args, "idempotency_key")?
+                let method = req_str(args, "method")?
+                let url = req_str(args, "target_url")?
+                let sref = req_str(args, "secret_ref")?
+                let payload = opt_str(args, "payload_json", "{}")
+                let cost = opt_i64(args, "cost", 0i64)
+                let oid = store_stage_outbox(bid, ikey, method, url, sref, payload, cost)?
+                "{\"outbox_id\":$oid,\"status\":\"staged\"}"
+            },
+            "txland_diff" => {
+                let bid = req_i64(args, "branch_id")?
+                let diff = store_diff(bid)?
+                format_diff_json(diff)
+            },
+            "txland_commit" => {
+                let bid = req_i64(args, "branch_id")?
+                let r = store_commit(bid)?
+                "{\"committed\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)},\"canonical_jcs\":${escape_jcs_str(r.canonical_jcs)}}"
+            },
+            "txland_rollback" => {
+                let bid = req_i64(args, "branch_id")?
+                let r = store_rollback(bid)?
+                "{\"rolled_back\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}"
+            },
+            "txland_audit_verify" => {
+                let ok = store_audit_verify()?
+                let rows = store_audit_list()?
+                let ok_str = if ok { "true" } else { "false" }
+                "{\"valid\":$ok_str,\"count\":${rows.len()}}"
+            },
+            _ => fail TxError.SqlFailed("unknown tool: ${call.name}"),
+        }
+    }
+    match res {
+        .Ok(text) => mcp.Tool.Result.text(text),
+        .Err(err) => mcp.Tool.Result.error(std.text.show(err)),
+    }
+}
+
+pub struct Gateway {
+    pub session: mcp.Session,
+}
+
+pub fn Gateway.new() -> Gateway fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("txland", "0.2.0")
+    let cat = build_catalog()?
+    let session = mcp.Session.new(cfg, cat)?
+    Gateway { session: session }
+}
+
+pub fn Gateway.handle_message(mut gw: Gateway, message: [u8]) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let ev = gw.session.feed(message)
+    if ev is .Some(event) {
+        match event {
+            .CallTool { call } => {
+                let result = dispatch_tool(call)
+                let _ = gw.session.reply_tool(call.id, result)
+            },
+            _ => {},
+        }
+    }
+    let outbound = gw.session.take_outbound()
+    let lines: Vec<str> = []
+    let n = outbound.len()
+    for i in 0..n {
+        let s = outbound[i].bytes.view_of()
+        let txt = std.text.from_utf8_slice(s) catch { std.Malformed { .. } => continue }
+        lines.push(txt)
+    }
+    lines
+}

@@ -51,3 +51,28 @@ Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — bu
 - `escrow_core_tests.blood` — exhaustive `pkg/verify` model-checking test asserting `Proved`.
 - `host_smoke_tests.blood` — compile-time integration smoke test for `pkg/mcp`, `sql.sqlite`, and `std.SecureMap`.
 - `main.blood` — minimal CLI entry point.
+
+## Day 2 Verification (2027-01-01, VPS `linux-x86_64`)
+
+- New modules:
+  - `audit_jcs.blood` — canonical **RFC 8785 (JCS)** JSON serializer + `SHA-256` hash-chain receipts and `verify_receipt_chain`.
+  - `branch_store.blood` — SQLite-backed MVCC staging store with read-your-writes delta tables (`branch_writes`), OCC read-set tracking (`branch_reads`), 3-way diff, `NoStaleAdmit` (version + lease epoch), shared `BudgetEscrow`, Credential-Free Outbox (`{{SECRET_REF}}` enforced), and chained audit receipts.
+  - `mcp_gateway.blood` — 9 standard MCP tools over `mcp.Session` with untrusted arguments parsed strictly into `std.SecureMap<str, str>`.
+  - `main.blood` — native NDJSON MCP stdio server (`--budget N`, optional `--db PATH` for persistent SQLite, default in-memory).
+  - `day2_tests.blood` — 3-agent swarm budget/conflict/rollback/tamper test, zero-secret boundary test, epoch expiration test, and full MCP JSON-RPC session test.
+- Checks:
+  - `blood check`: `ok: check`
+  - `blood test`: `10/10 passed` (`0 failed`, `0 refused`, including `Proof.Proved` 1,179 states / 2,566 edges / depth 10)
+  - `blood build --release -o dist/txland`: **6.6 MiB** native binary, verified live over stdio JSON-RPC (`initialize` -> `tools/list` [9 tools] -> `txland_fork` -> `txland_audit_verify`)
+  - `dist/escrow_core.wasm`: intact (`\0asm` v1, **5,741 B raw / 2,505 B gzip**, 8 `txland_escrow_*` exports)
+
+### MCP Tools
+
+`txland_fork`, `txland_kv_get`, `txland_kv_set`, `txland_kv_delete`, `txland_stage_outbox`, `txland_diff`, `txland_commit`, `txland_rollback`, `txland_audit_verify`.
+
+### Run (on VPS)
+
+```sh
+./dist/txland --budget 100                 # in-memory SQLite
+./dist/txland --db /path/to.db --budget 100 # persistent SQLite
+```

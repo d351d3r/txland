@@ -1,0 +1,137 @@
+namespace txland
+
+// RFC 8785 (JCS) canonical JSON serialization + SHA-256 hash-chain receipts.
+// Pure module (zero I/O, zero system needs).
+
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+@derive(Eq, Show)
+pub struct AuditReceipt {
+    pub seq: i64,
+    pub branch_id: i64,
+    pub event: str,
+    pub main_version: i64,
+    pub committed_budget: i64,
+    pub outbox_count: i64,
+    pub prev_hash: str,
+    pub timestamp_ns: i64,
+    pub canonical_jcs: str,
+    pub receipt_hash: str,
+}
+
+/// Escape a UTF-8 string per RFC 8785 / RFC 8259 minimal escaping rules.
+pub fn escape_jcs_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Canonical RFC 8785 JSON object with keys strictly sorted lexicographically:
+/// branch_id, committed_budget, event, main_version, outbox_count, prev_hash, seq, timestamp_ns.
+pub fn build_receipt_jcs(
+    seq: i64,
+    branch_id: i64,
+    event: str,
+    main_version: i64,
+    committed_budget: i64,
+    outbox_count: i64,
+    prev_hash: str,
+    timestamp_ns: i64,
+) -> str {
+    let ev = escape_jcs_str(event)
+    let ph = escape_jcs_str(prev_hash)
+    "{\"branch_id\":$branch_id,\"committed_budget\":$committed_budget,\"event\":$ev,\"main_version\":$main_version,\"outbox_count\":$outbox_count,\"prev_hash\":$ph,\"seq\":$seq,\"timestamp_ns\":$timestamp_ns}"
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn make_receipt(
+    seq: i64,
+    branch_id: i64,
+    event: str,
+    main_version: i64,
+    committed_budget: i64,
+    outbox_count: i64,
+    prev_hash: str,
+    timestamp_ns: i64,
+) -> AuditReceipt {
+    let jcs = build_receipt_jcs(
+        seq,
+        branch_id,
+        event,
+        main_version,
+        committed_budget,
+        outbox_count,
+        prev_hash,
+        timestamp_ns,
+    )
+    let hash = sha256_hex(jcs)
+    AuditReceipt {
+        seq: seq,
+        branch_id: branch_id,
+        event: event.clone(),
+        main_version: main_version,
+        committed_budget: committed_budget,
+        outbox_count: outbox_count,
+        prev_hash: prev_hash.clone(),
+        timestamp_ns: timestamp_ns,
+        canonical_jcs: jcs,
+        receipt_hash: hash,
+    }
+}
+
+/// Verify strict hash-chain integrity: genesis prev_hash, monotonic seq,
+/// prev_hash linkage, canonical JCS equality, and SHA-256 digest match.
+pub fn verify_receipt_chain(receipts: [AuditReceipt]) -> bool {
+    let expected_prev = GENESIS_HASH.clone()
+    let n = receipts.len()
+    for i in 0..n {
+        let r = receipts[i].clone()
+        let expected_seq: i64 = (i + 1u64).to_i64()
+        if r.seq != expected_seq { return false }
+        if r.prev_hash != expected_prev { return false }
+        let recomputed_jcs = build_receipt_jcs(
+            r.seq,
+            r.branch_id,
+            r.event,
+            r.main_version,
+            r.committed_budget,
+            r.outbox_count,
+            r.prev_hash,
+            r.timestamp_ns,
+        )
+        if r.canonical_jcs != recomputed_jcs { return false }
+        let recomputed_hash = sha256_hex(recomputed_jcs)
+        if r.receipt_hash != recomputed_hash { return false }
+        expected_prev = r.receipt_hash
+    }
+    true
+}

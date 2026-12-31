@@ -1,0 +1,510 @@
+namespace txland
+
+// SQLite-backed MVCC staging store with:
+// - Read-your-writes delta tables (branch_writes) and OCC read-set tracking (branch_reads)
+// - 3-way diff and NoStaleAdmit conflict detection (version + lease epoch)
+// - Shared-budget escrow (BudgetEscrow) across concurrent branches
+// - Credential-Free Outbox enforcing surrogate {{SECRET_REF}} descriptors
+// - RFC 8785 (JCS) + SHA-256 hash-chain audit receipts
+
+pub const BR_PHASE_OPEN: i64 = 1i64
+pub const BR_PHASE_COMMITTED: i64 = 2i64
+pub const BR_PHASE_ROLLED_BACK: i64 = 3i64
+
+@derive(Eq, Show)
+pub enum TxError {
+    NotFound,
+    NotOpen,
+    BudgetExceeded,
+    StaleBranch,
+    InvalidSecretRef,
+    DuplicateIdempotencyKey,
+    SqlFailed(str),
+}
+
+@derive(Eq, Show)
+pub struct BranchInfo {
+    pub branch_id: i64,
+    pub name: str,
+    pub phase: i64,
+    pub base_version: i64,
+    pub lease_epoch: i64,
+    pub reserved_budget: i64,
+    pub secret_ref: str,
+}
+
+@derive(Eq, Show)
+pub struct StagedKvRow {
+    pub key: str,
+    pub op: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct ReadTrackRow {
+    pub key: str,
+    pub read_version: i64,
+}
+
+@derive(Eq, Show)
+pub struct MainKvRow {
+    pub value: str,
+    pub version: i64,
+}
+
+@derive(Eq, Show)
+pub struct DiffEntry {
+    pub key: str,
+    pub op: str,
+    pub staged_value: str,
+    pub main_value: Option<str>,
+    pub base_version: i64,
+    pub main_version: i64,
+    pub conflict: bool,
+}
+
+@derive(Eq, Show)
+pub struct OutboxRow {
+    pub id: i64,
+    pub idempotency_key: str,
+    pub method: str,
+    pub target_url: str,
+    pub secret_ref: str,
+    pub payload_json: str,
+    pub cost: i64,
+    pub status: str,
+}
+
+@derive(Eq, Show)
+pub struct BranchDiff {
+    pub branch_id: i64,
+    pub base_version: i64,
+    pub current_main_version: i64,
+    pub lease_epoch: i64,
+    pub current_epoch: i64,
+    pub stale_epoch: bool,
+    pub reserved_budget: i64,
+    pub entries: Vec<DiffEntry>,
+    pub outbox: Vec<OutboxRow>,
+    pub has_conflict: bool,
+}
+
+// Row decoders for sql.query_as
+impl sql.Row for BranchInfo {
+    fn columns() -> Vec<str> {
+        ["branch_id", "name", "phase", "base_version", "lease_epoch", "reserved_budget", "secret_ref"]
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        BranchInfo {
+            branch_id: sql.internal.decode_at<i64>(r, map, 0u64)?,
+            name: sql.internal.decode_at<str>(r, map, 1u64)?,
+            phase: sql.internal.decode_at<i64>(r, map, 2u64)?,
+            base_version: sql.internal.decode_at<i64>(r, map, 3u64)?,
+            lease_epoch: sql.internal.decode_at<i64>(r, map, 4u64)?,
+            reserved_budget: sql.internal.decode_at<i64>(r, map, 5u64)?,
+            secret_ref: sql.internal.decode_at<str>(r, map, 6u64)?,
+        }
+    }
+}
+
+impl sql.Row for StagedKvRow {
+    fn columns() -> Vec<str> { ["k", "op", "v"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        StagedKvRow {
+            key: sql.internal.decode_at<str>(r, map, 0u64)?,
+            op: sql.internal.decode_at<str>(r, map, 1u64)?,
+            value: sql.internal.decode_at<str>(r, map, 2u64)?,
+        }
+    }
+}
+
+impl sql.Row for ReadTrackRow {
+    fn columns() -> Vec<str> { ["k", "read_version"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        ReadTrackRow {
+            key: sql.internal.decode_at<str>(r, map, 0u64)?,
+            read_version: sql.internal.decode_at<i64>(r, map, 1u64)?,
+        }
+    }
+}
+
+impl sql.Row for MainKvRow {
+    fn columns() -> Vec<str> { ["v", "version"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        MainKvRow {
+            value: sql.internal.decode_at<str>(r, map, 0u64)?,
+            version: sql.internal.decode_at<i64>(r, map, 1u64)?,
+        }
+    }
+}
+
+impl sql.Row for OutboxRow {
+    fn columns() -> Vec<str> {
+        ["id", "idempotency_key", "method", "target_url", "secret_ref", "payload_json", "cost", "status"]
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        OutboxRow {
+            id: sql.internal.decode_at<i64>(r, map, 0u64)?,
+            idempotency_key: sql.internal.decode_at<str>(r, map, 1u64)?,
+            method: sql.internal.decode_at<str>(r, map, 2u64)?,
+            target_url: sql.internal.decode_at<str>(r, map, 3u64)?,
+            secret_ref: sql.internal.decode_at<str>(r, map, 4u64)?,
+            payload_json: sql.internal.decode_at<str>(r, map, 5u64)?,
+            cost: sql.internal.decode_at<i64>(r, map, 6u64)?,
+            status: sql.internal.decode_at<str>(r, map, 7u64)?,
+        }
+    }
+}
+
+impl sql.Row for AuditReceipt {
+    fn columns() -> Vec<str> {
+        ["seq", "branch_id", "event", "main_version", "committed_budget", "outbox_count", "prev_hash", "timestamp_ns", "canonical_jcs", "receipt_hash"]
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        AuditReceipt {
+            seq: sql.internal.decode_at<i64>(r, map, 0u64)?,
+            branch_id: sql.internal.decode_at<i64>(r, map, 1u64)?,
+            event: sql.internal.decode_at<str>(r, map, 2u64)?,
+            main_version: sql.internal.decode_at<i64>(r, map, 3u64)?,
+            committed_budget: sql.internal.decode_at<i64>(r, map, 4u64)?,
+            outbox_count: sql.internal.decode_at<i64>(r, map, 5u64)?,
+            prev_hash: sql.internal.decode_at<str>(r, map, 6u64)?,
+            timestamp_ns: sql.internal.decode_at<i64>(r, map, 7u64)?,
+            canonical_jcs: sql.internal.decode_at<str>(r, map, 8u64)?,
+            receipt_hash: sql.internal.decode_at<str>(r, map, 9u64)?,
+        }
+    }
+}
+
+priv fn map_sql_err(e: sql.Error) -> TxError {
+    TxError.SqlFailed(std.text.show(e))
+}
+
+priv fn exec_sql(stmt: str, params: [sql.Val]) needs { sql.Db } fails { TxError } {
+    let _ = sql.exec(stmt, params) catch { e => fail map_sql_err(e) }
+}
+
+priv fn scalar_i64(stmt: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { TxError } {
+    sql.scalar<i64>(stmt, params) catch { e => fail map_sql_err(e) }
+}
+
+priv fn scalar_opt_i64(stmt: str, params: [sql.Val]) -> Option<i64> needs { sql.Db } fails { TxError } {
+    sql.scalar_opt<i64>(stmt, params) catch { e => fail map_sql_err(e) }
+}
+
+/// Only surrogate secret descriptors like {{SECRET_REF}} are allowed in staging.
+pub fn is_valid_secret_ref(s: str) -> bool {
+    s.len() > 4u64 && s.starts_with("{{") && s.ends_with("}}")
+}
+
+pub fn store_init(total_budget: i64) needs { sql.Db, std.sys.Clock } fails { TxError } {
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS txland_meta (id INTEGER PRIMARY KEY CHECK (id = 1), total_budget INTEGER NOT NULL, committed_total INTEGER NOT NULL, main_version INTEGER NOT NULL, current_epoch INTEGER NOT NULL)",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS main_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, version INTEGER NOT NULL)",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS branches (branch_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phase INTEGER NOT NULL, base_version INTEGER NOT NULL, lease_epoch INTEGER NOT NULL, reserved_budget INTEGER NOT NULL, secret_ref TEXT NOT NULL)",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS branch_reads (branch_id INTEGER NOT NULL, k TEXT NOT NULL, read_version INTEGER NOT NULL, PRIMARY KEY (branch_id, k))",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS branch_writes (branch_id INTEGER NOT NULL, k TEXT NOT NULL, op TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (branch_id, k))",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS outbox_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_id INTEGER NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, method TEXT NOT NULL, target_url TEXT NOT NULL, secret_ref TEXT NOT NULL, payload_json TEXT NOT NULL, cost INTEGER NOT NULL, status TEXT NOT NULL)",
+        [],
+    )?
+    exec_sql(
+        "CREATE TABLE IF NOT EXISTS audit_receipts (seq INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL, event TEXT NOT NULL, main_version INTEGER NOT NULL, committed_budget INTEGER NOT NULL, outbox_count INTEGER NOT NULL, prev_hash TEXT NOT NULL, timestamp_ns INTEGER NOT NULL, canonical_jcs TEXT NOT NULL, receipt_hash TEXT NOT NULL)",
+        [],
+    )?
+    exec_sql(
+        "INSERT OR IGNORE INTO txland_meta (id, total_budget, committed_total, main_version, current_epoch) VALUES (1, ?, 0, 0, 0)",
+        [.Int(total_budget)],
+    )?
+}
+
+priv fn append_receipt(branch_id: i64, event: str, outbox_count: i64) -> AuditReceipt needs { sql.Db, std.sys.Clock } fails { TxError } {
+    let last_seq_opt = scalar_opt_i64("SELECT MAX(seq) FROM audit_receipts", [])?
+    let next_seq = if last_seq_opt is .Some(s) { s + 1i64 } else { 1i64 }
+    let prev_hash = if next_seq == 1i64 {
+        GENESIS_HASH.clone()
+    } else {
+        let rows = sql.query_as<AuditReceipt>(
+            "SELECT seq, branch_id, event, main_version, committed_budget, outbox_count, prev_hash, timestamp_ns, canonical_jcs, receipt_hash FROM audit_receipts WHERE seq = ?",
+            [.Int(next_seq - 1i64)],
+        ) catch { e => fail map_sql_err(e) }
+        if rows.len() == 0u64 { GENESIS_HASH.clone() } else { rows[0].receipt_hash.clone() }
+    }
+    let main_ver = scalar_i64("SELECT main_version FROM txland_meta WHERE id = 1", [])?
+    let committed = scalar_i64("SELECT committed_total FROM txland_meta WHERE id = 1", [])?
+    let ts_ns = std.sys.Clock.wall().ns
+    let r = make_receipt(next_seq, branch_id, event, main_ver, committed, outbox_count, prev_hash, ts_ns)
+    exec_sql(
+        "INSERT INTO audit_receipts (seq, branch_id, event, main_version, committed_budget, outbox_count, prev_hash, timestamp_ns, canonical_jcs, receipt_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            .Int(r.seq),
+            .Int(r.branch_id),
+            .Text(r.event.clone()),
+            .Int(r.main_version),
+            .Int(r.committed_budget),
+            .Int(r.outbox_count),
+            .Text(r.prev_hash.clone()),
+            .Int(r.timestamp_ns),
+            .Text(r.canonical_jcs.clone()),
+            .Text(r.receipt_hash.clone()),
+        ],
+    )?
+    r
+}
+
+pub fn get_branch_info(branch_id: i64) -> BranchInfo needs { sql.Db } fails { TxError } {
+    let rows = sql.query_as<BranchInfo>(
+        "SELECT branch_id, name, phase, base_version, lease_epoch, reserved_budget, secret_ref FROM branches WHERE branch_id = ?",
+        [.Int(branch_id)],
+    ) catch { e => fail map_sql_err(e) }
+    if rows.len() == 0u64 { fail .NotFound }
+    rows[0].clone()
+}
+
+priv fn require_open_branch(branch_id: i64) -> BranchInfo needs { sql.Db } fails { TxError } {
+    let info = get_branch_info(branch_id)?
+    if info.phase != BR_PHASE_OPEN { fail .NotOpen }
+    info
+}
+
+pub fn store_fork(name: str, secret_ref: str) -> BranchInfo needs { sql.Db, std.sys.Clock } fails { TxError } {
+    if !is_valid_secret_ref(secret_ref) { fail .InvalidSecretRef }
+    let base_ver = scalar_i64("SELECT main_version FROM txland_meta WHERE id = 1", [])?
+    let epoch = scalar_i64("SELECT current_epoch FROM txland_meta WHERE id = 1", [])?
+    exec_sql(
+        "INSERT INTO branches (name, phase, base_version, lease_epoch, reserved_budget, secret_ref) VALUES (?, ?, ?, ?, 0, ?)",
+        [.Text(name.clone()), .Int(BR_PHASE_OPEN), .Int(base_ver), .Int(epoch), .Text(secret_ref.clone())],
+    )?
+    let bid = scalar_i64("SELECT last_insert_rowid()", [])?
+    let _ = append_receipt(bid, "fork", 0i64)?
+    get_branch_info(bid)?
+}
+
+priv fn lookup_main_kv(key: str) -> Option<MainKvRow> needs { sql.Db } fails { TxError } {
+    let rows = sql.query_as<MainKvRow>(
+        "SELECT v, version FROM main_kv WHERE k = ?",
+        [.Text(key.clone())],
+    ) catch { e => fail map_sql_err(e) }
+    if rows.len() == 0u64 { .None } else { .Some(rows[0].clone()) }
+}
+
+pub fn store_kv_get(branch_id: i64, key: str) -> Option<str> needs { sql.Db } fails { TxError } {
+    let _ = require_open_branch(branch_id)?
+    let staged = sql.query_as<StagedKvRow>(
+        "SELECT k, op, v FROM branch_writes WHERE branch_id = ? AND k = ?",
+        [.Int(branch_id), .Text(key.clone())],
+    ) catch { e => fail map_sql_err(e) }
+    if staged.len() > 0u64 {
+        if staged[0].op == "del" { return .None }
+        return .Some(staged[0].value.clone())
+    }
+    let main_opt = lookup_main_kv(key)?
+    let read_ver = if main_opt is .Some(m) { m.version } else { 0i64 }
+    exec_sql(
+        "INSERT OR IGNORE INTO branch_reads (branch_id, k, read_version) VALUES (?, ?, ?)",
+        [.Int(branch_id), .Text(key.clone()), .Int(read_ver)],
+    )?
+    if main_opt is .Some(m) { .Some(m.value) } else { .None }
+}
+
+pub fn store_kv_set(branch_id: i64, key: str, value: str) needs { sql.Db } fails { TxError } {
+    let _ = require_open_branch(branch_id)?
+    exec_sql(
+        "INSERT INTO branch_writes (branch_id, k, op, v) VALUES (?, ?, 'set', ?) ON CONFLICT(branch_id, k) DO UPDATE SET op = 'set', v = excluded.v",
+        [.Int(branch_id), .Text(key.clone()), .Text(value.clone())],
+    )?
+}
+
+pub fn store_kv_delete(branch_id: i64, key: str) needs { sql.Db } fails { TxError } {
+    let _ = require_open_branch(branch_id)?
+    exec_sql(
+        "INSERT INTO branch_writes (branch_id, k, op, v) VALUES (?, ?, 'del', '') ON CONFLICT(branch_id, k) DO UPDATE SET op = 'del', v = ''",
+        [.Int(branch_id), .Text(key.clone())],
+    )?
+}
+
+pub fn store_stage_outbox(
+    branch_id: i64,
+    idempotency_key: str,
+    method: str,
+    target_url: str,
+    secret_ref: str,
+    payload_json: str,
+    cost: i64,
+) -> i64 needs { sql.Db } fails { TxError } {
+    if cost < 0i64 { fail .BudgetExceeded }
+    if !is_valid_secret_ref(secret_ref) { fail .InvalidSecretRef }
+    let info = require_open_branch(branch_id)?
+    let dup = scalar_i64(
+        "SELECT COUNT(*) FROM outbox_entries WHERE idempotency_key = ?",
+        [.Text(idempotency_key.clone())],
+    )?
+    if dup > 0i64 { fail .DuplicateIdempotencyKey }
+    let total_budget = scalar_i64("SELECT total_budget FROM txland_meta WHERE id = 1", [])?
+    let committed = scalar_i64("SELECT committed_total FROM txland_meta WHERE id = 1", [])?
+    let reserved = scalar_i64(
+        "SELECT COALESCE(SUM(reserved_budget), 0) FROM branches WHERE phase = ?",
+        [.Int(BR_PHASE_OPEN)],
+    )?
+    if committed + reserved + cost > total_budget { fail .BudgetExceeded }
+    exec_sql(
+        "INSERT INTO outbox_entries (branch_id, idempotency_key, method, target_url, secret_ref, payload_json, cost, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged')",
+        [
+            .Int(branch_id),
+            .Text(idempotency_key.clone()),
+            .Text(method.clone()),
+            .Text(target_url.clone()),
+            .Text(secret_ref.clone()),
+            .Text(payload_json.clone()),
+            .Int(cost),
+        ],
+    )?
+    let oid = scalar_i64("SELECT last_insert_rowid()", [])?
+    exec_sql(
+        "UPDATE branches SET reserved_budget = ? WHERE branch_id = ?",
+        [.Int(info.reserved_budget + cost), .Int(branch_id)],
+    )?
+    oid
+}
+
+pub fn store_diff(branch_id: i64) -> BranchDiff needs { sql.Db } fails { TxError } {
+    let info = get_branch_info(branch_id)?
+    let cur_main_ver = scalar_i64("SELECT main_version FROM txland_meta WHERE id = 1", [])?
+    let cur_epoch = scalar_i64("SELECT current_epoch FROM txland_meta WHERE id = 1", [])?
+    let stale_epoch = info.lease_epoch != cur_epoch
+    let writes = sql.query_as<StagedKvRow>(
+        "SELECT k, op, v FROM branch_writes WHERE branch_id = ? ORDER BY k",
+        [.Int(branch_id)],
+    ) catch { e => fail map_sql_err(e) }
+    let outbox = sql.query_as<OutboxRow>(
+        "SELECT id, idempotency_key, method, target_url, secret_ref, payload_json, cost, status FROM outbox_entries WHERE branch_id = ? ORDER BY id",
+        [.Int(branch_id)],
+    ) catch { e => fail map_sql_err(e) }
+    let entries: Vec<DiffEntry> = []
+    let has_conflict = stale_epoch
+    let wn = writes.len()
+    for i in 0..wn {
+        let w = writes[i].clone()
+        let main_opt = lookup_main_kv(w.key)?
+        let mv = if main_opt is .Some(m) { m.version } else { 0i64 }
+        let mval: Option<str> = if main_opt is .Some(m) { .Some(m.value) } else { .None }
+        let conflict = mv > info.base_version
+        if conflict { has_conflict = true }
+        entries.push(DiffEntry {
+            key: w.key,
+            op: w.op,
+            staged_value: w.value,
+            main_value: mval,
+            base_version: info.base_version,
+            main_version: mv,
+            conflict: conflict,
+        })
+    }
+    // Check read-set OCC conflicts even for keys not written by this branch.
+    let reads = sql.query_as<ReadTrackRow>(
+        "SELECT k, read_version FROM branch_reads WHERE branch_id = ?",
+        [.Int(branch_id)],
+    ) catch { e => fail map_sql_err(e) }
+    let rn = reads.len()
+    for i in 0..rn {
+        let rr = reads[i].clone()
+        let main_opt = lookup_main_kv(rr.key)?
+        let mv = if main_opt is .Some(m) { m.version } else { 0i64 }
+        if mv > rr.read_version { has_conflict = true }
+    }
+    BranchDiff {
+        branch_id: branch_id,
+        base_version: info.base_version,
+        current_main_version: cur_main_ver,
+        lease_epoch: info.lease_epoch,
+        current_epoch: cur_epoch,
+        stale_epoch: stale_epoch,
+        reserved_budget: info.reserved_budget,
+        entries: entries,
+        outbox: outbox,
+        has_conflict: has_conflict,
+    }
+}
+
+pub fn store_commit(branch_id: i64) -> AuditReceipt needs { sql.Db, std.sys.Clock } fails { TxError } {
+    let info = require_open_branch(branch_id)?
+    let diff = store_diff(branch_id)?
+    // NoStaleAdmit: reject stale lease epoch or any OCC read/write conflict.
+    if diff.has_conflict { fail .StaleBranch }
+    let next_ver = diff.current_main_version + 1i64
+    let en = diff.entries.len()
+    for i in 0..en {
+        let e = diff.entries[i].clone()
+        if e.op == "del" {
+            exec_sql("DELETE FROM main_kv WHERE k = ?", [.Text(e.key)])?
+        } else {
+            exec_sql(
+                "INSERT INTO main_kv (k, v, version) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, version = excluded.version",
+                [.Text(e.key), .Text(e.staged_value), .Int(next_ver)],
+            )?
+        }
+    }
+    let outbox_cnt: i64 = diff.outbox.len().to_i64()
+    exec_sql(
+        "UPDATE outbox_entries SET status = 'committed' WHERE branch_id = ? AND status = 'staged'",
+        [.Int(branch_id)],
+    )?
+    let committed = scalar_i64("SELECT committed_total FROM txland_meta WHERE id = 1", [])?
+    exec_sql(
+        "UPDATE txland_meta SET committed_total = ?, main_version = ? WHERE id = 1",
+        [.Int(committed + info.reserved_budget), .Int(next_ver)],
+    )?
+    exec_sql(
+        "UPDATE branches SET phase = ?, reserved_budget = 0 WHERE branch_id = ?",
+        [.Int(BR_PHASE_COMMITTED), .Int(branch_id)],
+    )?
+    append_receipt(branch_id, "commit", outbox_cnt)?
+}
+
+pub fn store_rollback(branch_id: i64) -> AuditReceipt needs { sql.Db, std.sys.Clock } fails { TxError } {
+    let _ = require_open_branch(branch_id)?
+    exec_sql(
+        "UPDATE outbox_entries SET status = 'rolled_back' WHERE branch_id = ? AND status = 'staged'",
+        [.Int(branch_id)],
+    )?
+    exec_sql("DELETE FROM branch_writes WHERE branch_id = ?", [.Int(branch_id)])?
+    exec_sql("DELETE FROM branch_reads WHERE branch_id = ?", [.Int(branch_id)])?
+    exec_sql(
+        "UPDATE branches SET phase = ?, reserved_budget = 0 WHERE branch_id = ?",
+        [.Int(BR_PHASE_ROLLED_BACK), .Int(branch_id)],
+    )?
+    append_receipt(branch_id, "rollback", 0i64)?
+}
+
+pub fn store_advance_epoch() -> i64 needs { sql.Db } fails { TxError } {
+    let cur = scalar_i64("SELECT current_epoch FROM txland_meta WHERE id = 1", [])?
+    let next = cur + 1i64
+    exec_sql("UPDATE txland_meta SET current_epoch = ? WHERE id = 1", [.Int(next)])?
+    next
+}
+
+pub fn store_audit_list() -> Vec<AuditReceipt> needs { sql.Db } fails { TxError } {
+    sql.query_as<AuditReceipt>(
+        "SELECT seq, branch_id, event, main_version, committed_budget, outbox_count, prev_hash, timestamp_ns, canonical_jcs, receipt_hash FROM audit_receipts ORDER BY seq",
+        [],
+    ) catch { e => fail map_sql_err(e) }
+}
+
+pub fn store_audit_verify() -> bool needs { sql.Db } fails { TxError } {
+    let rows = store_audit_list()?
+    verify_receipt_chain(rows)
+}

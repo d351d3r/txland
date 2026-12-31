@@ -1,12 +1,46 @@
 # txland
 
-**Transactional Execution Finality & MVCC Staging Gateway for AI Agents.**
+**`git branch` + `diff` + `commit` for AI agent database mutations and external API calls.**
 
-> Git and `Ataraxy/land` atomically land code branches. `txland` atomically lands database mutations and external API calls.
+> Git and `Ataraxy/land` let agents safely edit code in branches and merge only what passes review. `txland` brings that exact same safety net to databases and HTTP APIs.
 
-`txland` sits between autonomous AI agents (via standard **MCP**) and the outside world. Agents work freely inside isolated staging branches with **zero raw credentials in memory**, reserve spend from a shared swarm **`BudgetEscrow`**, inspect a unified **3-way diff**, and commit atomically (`land`) — or roll back without leaving a single side effect.
+---
 
-The `BudgetEscrow` state machine is written in pure [Blood](https://github.com/anomalyco/blood), exhaustively model-checked via `pkg/verify` (**`Proof.Proved`** across 1,179 reachable states), and compiled to a **2.5 KiB gzipped WebAssembly module** embeddable in any Go, Rust, or Node host.
+## The Problem
+
+Most teams keep AI agents stuck in **read-only chat mode** because the moment an agent can mutate a database or call an external API (payments, CRM, Jira, email, cloud), four things break immediately:
+
+1. **You can't undo the outside world.** If an agent fails on step 8 of 10, the `POST` it sent on step 3 and the row it overwrote in SQL are already live. Unlike code, there is no `git branch` or `git reset` for databases and SaaS APIs.
+2. **Per-call approval kills autonomy.** Existing MCP proxies ask a human to click "Allow" on *every single tool call*. On a 20-step task, humans become rubber-stamp buttons — or turn the checks off.
+3. **API keys sit inside the agent's environment.** To call Stripe, GitHub, or a CRM, agents are handed real tokens. A single prompt injection from an email, ticket, or web page can exfiltrate them.
+4. **Agent swarms overspend and overwrite each other.** Three parallel agents read the same `$100` budget and the same row: two spend `$60` each (`$120 > $100`), or the slower agent silently clobbers the faster agent's update.
+
+---
+
+## Without `txland` vs. With `txland`
+
+| Scenario | Without `txland` | With `txland` |
+|---|---|---|
+| Agent fails halfway through a multi-step task | Partial DB writes and live HTTP `POST`s left in production | `rollback` discards the entire branch with zero side effects |
+| Reviewing agent actions | Click "Approve" 20–30 times per task | Review one unified **3-way diff** and click `commit` (`land`) once |
+| Prompt injection tries to steal API keys | Real token leaked from agent memory/env | Agent only sees surrogate labels like `{{SECRET_STRIPE}}` |
+| 3 parallel agents share a `$100` budget | Race conditions cause overspend or silent overwrites | Shared `BudgetEscrow` reserves spend; stale commits are rejected (`NoStaleAdmit`) |
+
+---
+
+## How It Works (30-Second Walkthrough)
+
+Three agents share a **`$100` budget** and connect to `txland` over standard MCP:
+
+1. **Branch A** forks, stages `account:1 = "bal=40"`, and queues a `$60` charge with `secret_ref: "{{SECRET_STRIPE_A}}"`. Remaining budget: `$40`.
+2. **Branch B** forks from the same version, stages `account:1 = "bal=60"`, and queues a `$40` charge. Remaining budget: `$0`.
+3. **Branch C** tries to queue a `$10` charge → **rejected immediately** (`BudgetExceeded`).
+4. **Branch A** commits (`land`). `main` advances from version `0` to `1` (`$60` committed).
+5. **Branch B** inspects its diff → sees `conflict: true` on `account:1`. Trying to commit is **rejected** (`StaleBranch` / `NoStaleAdmit`). Branch B rolls back, freeing its `$40` reserve.
+6. **Branch C** retries its `$10` charge and commits cleanly (`$70` total committed, `$30` remaining).
+7. The external Go **`txland-courier`** resolves `{{SECRET_STRIPE_A}}` and `{{SECRET_STRIPE_C}}` from your Vault *outside* `txland`, injects `Authorization: Bearer ...` + `Idempotency-Key` on the wire, delivers the 2 HTTP requests, and records `deliver:200` receipts. **Zero raw secret bytes ever enter SQLite.**
+
+Run this exact scenario locally with one command: `make demo`.
 
 ---
 
@@ -24,9 +58,9 @@ flowchart LR
     C -->|mark-delivered + receipt| G
 ```
 
-### Core Guarantees
+### How It's Guaranteed Under the Hood
 
-1. **Formal Safety (`Proof.Proved`):** `escrow_core.blood` is zero-I/O, zero-string, and exhaustively checked by Blood `pkg/verify` (`1,179` states, `2,566` edges, max depth `10`):
+1. **Formal Safety (`Proof.Proved`):** `escrow_core.blood` is zero-I/O, zero-string, and exhaustively model-checked by Blood `pkg/verify` (`1,179` states, `2,566` edges, max depth `10`):
    - **Budget conservation:** `committed_total + reserved_total <= total_budget`
    - **Single finality:** no double commit or double rollback
    - **`NoStaleAdmit` (OCC/CAS):** commit requires `base_version == main_version` and `lease_epoch == current_epoch`

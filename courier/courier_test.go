@@ -153,3 +153,57 @@ func TestCourierDeliversWithZeroSecretInDB(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: raw secret found in SQLite DB file!")
 	}
 }
+
+func TestCourierDryRunSendsZeroHTTPRequests(t *testing.T) {
+	const realSecret = "sk_live_DRY_RUN_SECRET"
+	const secretRef = "{{SECRET_DRY}}"
+
+	hit := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	txlandBin := filepath.Clean("../dist/txland")
+	dbPath := filepath.Join(t.TempDir(), "dryrun.db")
+
+	stageArgs, _ := json.Marshal(map[string]any{
+		"branch_id":       1,
+		"idempotency_key": "dry-idem-1",
+		"method":          "POST",
+		"target_url":      srv.URL + "/dry",
+		"secret_ref":      secretRef,
+		"payload_json":    `{"x":1}`,
+		"cost":            10,
+	})
+	runMCPSession(t, txlandBin, dbPath, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"dry-test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"txland_fork","arguments":{"name":"dry-agent","secret_ref":"` + secretRef + `"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"txland_stage_outbox","arguments":` + string(stageArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"txland_commit","arguments":{"branch_id":1}}}`,
+	})
+
+	var buf bytes.Buffer
+	n, err := DeliverPendingWithOptions(
+		context.Background(),
+		txlandBin,
+		dbPath,
+		map[string]string{secretRef: realSecret},
+		srv.Client(),
+		DeliverOptions{DryRun: true, Out: &buf},
+	)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if n != 1 || hit != 0 {
+		t.Fatalf("expected n=1 hit=0, got n=%d hit=%d", n, hit)
+	}
+	if strings.Contains(buf.String(), realSecret) {
+		t.Fatalf("dry-run leaked secret into output!")
+	}
+	if !strings.Contains(buf.String(), secretRef) {
+		t.Fatalf("expected secret_ref in dry-run plan: %s", buf.String())
+	}
+}

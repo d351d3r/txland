@@ -1,95 +1,173 @@
 # txland
 
-Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — built on [Blood](https://github.com/anomalyco/blood) with a formally checked `BudgetEscrow` core (`pkg/verify` -> `Proved`) compiled to portable `wasm32`.
+**Transactional Execution Finality & MVCC Staging Gateway for AI Agents.**
 
-> `Ataraxy/land` lands Git branches; `txland` atomically lands database and external API branches.
+> Git and `Ataraxy/land` atomically land code branches. `txland` atomically lands database mutations and external API calls.
 
-## Pinned Toolchain
+`txland` sits between autonomous AI agents (via standard **MCP**) and the outside world. Agents work freely inside isolated staging branches with **zero raw credentials in memory**, reserve spend from a shared swarm **`BudgetEscrow`**, inspect a unified **3-way diff**, and commit atomically (`land`) — or roll back without leaving a single side effect.
 
-- Canonical repo: `https://github.com/d351d3r/txland` (submodule `projects/txland` inside `life-os`).
-- Primary environment: VPS (`linux-x86_64`, `~/projects/life-os/projects/txland`).
-- Blood: `0.0.29` (VPS `#60aab0c7`, store vintage `#0a10e4f8`), LLVM/LLD `20.1.8` (`clang`, `wasm-ld`) — see `.blood-version`.
+The `BudgetEscrow` state machine is written in pure [Blood](https://github.com/anomalyco/blood), exhaustively model-checked via `pkg/verify` (**`Proof.Proved`** across 1,179 reachable states), and compiled to a **2.5 KiB gzipped WebAssembly module** embeddable in any Go, Rust, or Node host.
 
-## Architectural Contract (Day 1)
+---
 
-1. **Compile-time `needs` / `provide` for deterministic tests:**
-   Blood resolves `needs` / `provide` statically at compile time. Tests swap external I/O for in-memory providers (`std.sys.MemFs`, `sql.sqlite` memory DB, deterministic clocks); runtime branch isolation uses an explicit `branch_id -> BranchSandbox` map inside `BranchStore`.
-2. **Pure verifiable core (`escrow_core.blood`):**
-   Zero I/O, zero strings, zero system `needs`, small finite integer domain. Verified exhaustively by `pkg/verify` (`Proof.Proved` — never `Bounded`/`Sampled`) over 4 invariants:
-   - Budget conservation: `committed_total + reserved_total <= total_budget`.
-   - Single finality / no double commit or double rollback.
-   - `NoStaleAdmit` (OCC/CAS): commit allowed only if `base_version == main_version` and `lease_epoch == current_epoch`.
-   - Outbox/budget consistency and surrogate `SecretRef` IDs (no raw secrets in staging).
-3. **Portable WASM policy engine:**
-   `escrow_core` compiles directly to `wasm32-unknown-unknown` (`--emit cdylib`) with zero host `needs`, allowing embedding inside production Go/Rust gateways.
-4. **Pre-alpha security hygiene for live `land`:**
-   - Untrusted MCP/HTTP JSON arguments parsed strictly into `std.SecureMap` (never unseeded `std.Map`).
-   - Live TLS/crypto must use `crypto.awslc` + `tls.awslc` (or an external courier process), never unaudited `pkg/tls` or `--dev` builds with live tokens.
-   - Audit receipts canonicalized via **RFC 8785 (JCS) + SHA-256**.
+## Architecture
 
-## Day 1 Verification (2027-01-01)
-
-- `blood lint`: `0 lint findings`
-- `blood check`: `ok: check`
-- `blood test`: `6/6 passed` (`0 failed`, `0 refused`)
-  - `escrow model proved exhaustively`: **`Proof.Proved`** (**1,179 states**, **2,566 edges**, **max depth 10**)
-  - `escrow rejects stale commit (NoStaleAdmit)`: passed
-  - `mcp catalog and line framer smoke`: passed
-  - `sqlite memory outbox staging with compile-time provide`: passed
-  - `untrusted mcp args stored in SecureMap`: passed
-- WASM build:
-  ```sh
-  blood build txland.wasm_escrow_commit --target wasm32-unknown-unknown --emit cdylib --release --opt z -o dist/escrow_core.wasm
-  ```
-  - Magic: `\0asm` v1, **5,741 bytes raw**, **2,505 bytes gzip (level 9)** on VPS Linux x86_64 (macOS arm64: 5,667 B / 2,529 B)
-  - Exports: `txland_escrow_{init,fork,reserve,stage_outbox,commit,rollback,advance_epoch,can_commit}` (+ `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`)
-- Official Blood registry confirmed: `crypto.awslc` and `tls.awslc` available for audited TLS/crypto on live `land`.
-
-## Layout
-
-- `escrow_core.blood` — pure finite-state `BudgetEscrow` + `Outbox` state machine with `@export` WASM ABI.
-- `escrow_core_tests.blood` — exhaustive `pkg/verify` model-checking test asserting `Proved`.
-- `host_smoke_tests.blood` — compile-time integration smoke test for `pkg/mcp`, `sql.sqlite`, and `std.SecureMap`.
-- `main.blood` — minimal CLI entry point.
-
-## Day 2 Verification (2027-01-01, VPS `linux-x86_64`)
-
-- New modules:
-  - `audit_jcs.blood` — canonical **RFC 8785 (JCS)** JSON serializer + `SHA-256` hash-chain receipts and `verify_receipt_chain`.
-  - `branch_store.blood` — SQLite-backed MVCC staging store with read-your-writes delta tables (`branch_writes`), OCC read-set tracking (`branch_reads`), 3-way diff, `NoStaleAdmit` (version + lease epoch), shared `BudgetEscrow`, Credential-Free Outbox (`{{SECRET_REF}}` enforced), and chained audit receipts.
-  - `mcp_gateway.blood` — 9 standard MCP tools over `mcp.Session` with untrusted arguments parsed strictly into `std.SecureMap<str, str>`.
-  - `main.blood` — native NDJSON MCP stdio server (`--budget N`, optional `--db PATH` for persistent SQLite, default in-memory).
-  - `day2_tests.blood` — 3-agent swarm budget/conflict/rollback/tamper test, zero-secret boundary test, epoch expiration test, and full MCP JSON-RPC session test.
-- Checks:
-  - `blood check`: `ok: check`
-  - `blood test`: `10/10 passed` (`0 failed`, `0 refused`, including `Proof.Proved` 1,179 states / 2,566 edges / depth 10)
-  - `blood build --release -o dist/txland`: **6.6 MiB** native binary, verified live over stdio JSON-RPC (`initialize` -> `tools/list` [9 tools] -> `txland_fork` -> `txland_audit_verify`)
-  - `dist/escrow_core.wasm`: intact (`\0asm` v1, **5,741 B raw / 2,505 B gzip**, 8 `txland_escrow_*` exports)
-
-### MCP Tools
-
-`txland_fork`, `txland_kv_get`, `txland_kv_set`, `txland_kv_delete`, `txland_stage_outbox`, `txland_diff`, `txland_commit`, `txland_rollback`, `txland_audit_verify`.
-
-### Run (on VPS)
-
-```sh
-./dist/txland --budget 100                 # in-memory SQLite
-./dist/txland --db /path/to.db --budget 100 # persistent SQLite
+```mermaid
+flowchart LR
+    A[AI Agents / Swarm] -->|MCP JSON-RPC stdio| G[txland Gateway\nBlood 0.0.29]
+    G -->|read-your-writes + OCC| DB[(SQLite MVCC\nbranch_writes / branch_reads)]
+    G -->|pure policy check| W[escrow_core.wasm\nProved BudgetEscrow]
+    G -->|append-only| AU[(RFC 8785 JCS +\nSHA-256 Audit Chain)]
+    DB -->|committed outbox\nsecret_ref only| C[txland-courier\nGo 1.27.5]
+    V[(External Vault)] -->|inject token on wire| C
+    C -->|HTTPS + Idempotency-Key| EXT[External APIs / SaaS]
+    C -->|mark-delivered + receipt| G
 ```
 
-## Day 3 Verification (2027-01-01, VPS `linux-x86_64`)
+### Core Guarantees
 
-- **Zero lint findings:** `blood lint` -> `ok: 0 lint findings` (`OutboxSpec`, explicit error handling, `@derive(Copy)` on `CliCmd`, `txland_advance_epoch` wired as the 10th MCP tool, dead template removed).
-- **Outbox delivery CLI:**
-  - `./dist/txland --db <path> outbox-pending` — emits committed Credential-Free Outbox rows as JSON lines.
-  - `./dist/txland --db <path> outbox-mark-delivered <id> <http_status>` — marks delivery and appends an RFC 8785 JCS + `SHA-256` `deliver:<status>` audit receipt.
-- **Node 24 WASM host harness** (`wasm-host/escrow_wasm_test.mjs`):
-  - `node --test wasm-host/escrow_wasm_test.mjs` -> **`2/2 pass`** (budget conservation, single finality, `NoStaleAdmit`, epoch expiration against `dist/escrow_core.wasm`).
-- **Go 1.27.5 Outbox Courier** (`courier/`):
-  - Resolves `{{SECRET_REF}}` strictly outside Blood memory, executes HTTP with `Authorization: Bearer` + `Idempotency-Key`, and marks delivery back in `txland`.
-  - `cd courier && go test -v ./...` -> **`PASS`** (proves exact delivery, idempotent rerun with 0 duplicates, `audit_verify` `valid:true count:3`, and **0 raw secret bytes** anywhere in the SQLite DB file).
-- **Suite:** `blood check` (`ok`), `blood test` (`10/10 passed`, `Proof.Proved` intact).
+1. **Formal Safety (`Proof.Proved`):** `escrow_core.blood` is zero-I/O, zero-string, and exhaustively checked by Blood `pkg/verify` (`1,179` states, `2,566` edges, max depth `10`):
+   - **Budget conservation:** `committed_total + reserved_total <= total_budget`
+   - **Single finality:** no double commit or double rollback
+   - **`NoStaleAdmit` (OCC/CAS):** commit requires `base_version == main_version` and `lease_epoch == current_epoch`
+   - **Outbox consistency:** staged outbox count never exceeds reserved budget
+2. **Zero-Secret Staging Boundary:** Staging tables only accept surrogate descriptors (`{{SECRET_REF}}`). Raw API tokens are rejected on ingress and injected strictly by the external Go `1.27.5` `txland-courier` process at delivery time.
+3. **Hardened Protocol Input:** All untrusted MCP JSON-RPC tool arguments are parsed into SipHash-keyed `std.SecureMap<str, str>` (never unseeded hash maps).
+4. **Tamper-Evident Audit Trail:** Every `fork`, `commit`, `rollback`, and `deliver:<status>` event emits an **RFC 8785 (JCS)** canonical JSON receipt chained via **SHA-256**.
+5. **Portable Policy Core:** `escrow_core.wasm` (`\0asm` v1, **5.7 KiB raw / 2.5 KiB gzip**) exports all 8 policy transitions with a zero-dependency Node wrapper (`wasm-host/escrow.mjs`).
 
-### MCP Tools (10)
+---
 
-`txland_fork`, `txland_kv_get`, `txland_kv_set`, `txland_kv_delete`, `txland_stage_outbox`, `txland_diff`, `txland_commit`, `txland_rollback`, `txland_advance_epoch`, `txland_audit_verify`.
+## Quick Start
+
+### Prerequisites
+
+- [Blood `0.0.29`](https://github.com/anomalyco/blood) (pinned in `.blood-version`)
+- `lld` / `wasm-ld` (LLVM `20.1.8+`)
+- Go `1.27.5+` (for `txland-courier`)
+- Node `24+` (for WASM host SDK tests)
+
+### Build, Test, and Demo
+
+```sh
+make build   # builds dist/txland, dist/escrow_core.wasm, dist/txland-courier
+make test    # blood lint (0 findings), blood check, blood test, Node WASM tests, Go race tests
+make demo    # runs 3-agent swarm conflict + rollback + courier delivery + zero-secret DB proof
+```
+
+### MCP Client Configuration
+
+Add `txland` to OpenCode, Claude Code, or any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "txland": {
+      "command": "/path/to/txland/dist/txland",
+      "args": ["--db", "/path/to/txland.db", "--budget", "100"]
+    }
+  }
+}
+```
+
+---
+
+## MCP Tools (12)
+
+| Tool | Purpose |
+|---|---|
+| `txland_status` | Global budget escrow, `main_version`, `current_epoch`, open branches, pending outbox, and audit validity |
+| `txland_list_branches` | List all branches with phase, version, epoch, reserve, and surrogate `secret_ref` |
+| `txland_fork` | Fork an isolated MVCC staging branch bound to `{{SECRET_REF}}` |
+| `txland_kv_get` | Read a key inside a branch (read-your-writes + OCC read-set tracking) |
+| `txland_kv_set` | Stage a KV write without mutating `main` |
+| `txland_kv_delete` | Stage a KV delete without mutating `main` |
+| `txland_stage_outbox` | Stage a Credential-Free external HTTP action with `BudgetEscrow` reserve |
+| `txland_diff` | Compute 3-way KV diff, staged outbox count, reserve, and OCC/epoch conflict flags |
+| `txland_commit` | Atomically land a conflict-free branch into `main` and append a JCS+SHA-256 receipt |
+| `txland_rollback` | Discard staged writes, release reserved budget, and append a receipt |
+| `txland_advance_epoch` | Rotate global lease epoch, invalidating stale open branches (`NoStaleAdmit`) |
+| `txland_audit_verify` | Verify the entire RFC 8785 JCS + SHA-256 audit receipt hash chain |
+
+---
+
+## CLI Reference
+
+```text
+txland [--db PATH] [--budget N] [command]
+
+commands:
+  serve                               Run MCP JSON-RPC server over stdio (default)
+  status                              Print global budget, epoch, and audit summary
+  branches                            List all staging branches
+  diff <branch_id>                    Print 3-way diff for a branch
+  commit <branch_id>                  Atomically land a conflict-free branch
+  rollback <branch_id>                Roll back a branch and release reserved budget
+  audit-verify                        Verify RFC 8785 JCS + SHA-256 receipt chain
+  outbox-pending                      Emit committed outbox rows as NDJSON
+  outbox-mark-delivered <id> <status> Mark outbox entry delivered with audit receipt
+  --version, -V                       Print version
+  --help, -h                          Print help
+```
+
+### External Outbox Courier (`txland-courier`)
+
+```sh
+TXLAND_VAULT_JSON='{"{{SECRET_STRIPE}}":"sk_live_..."}' \
+  ./dist/txland-courier --txland-bin ./dist/txland --db /path/to/txland.db --dry-run
+
+TXLAND_VAULT_JSON='{"{{SECRET_STRIPE}}":"sk_live_..."}' \
+  ./dist/txland-courier --txland-bin ./dist/txland --db /path/to/txland.db --watch 2s
+```
+
+---
+
+## Portable WASM Policy SDK
+
+```js
+import { EscrowPolicy } from "./wasm-host/escrow.mjs";
+
+const policy = await EscrowPolicy.load("./dist/escrow_core.wasm");
+try {
+  policy.init(2);
+  policy.fork(0, 11);
+  policy.fork(1, 22);
+  policy.reserve(0, 1);
+  policy.reserve(1, 1);
+  policy.commit(0);   // true
+  policy.commit(1);   // false (NoStaleAdmit)
+  policy.rollback(1); // true
+} finally {
+  policy.dispose();
+}
+```
+
+---
+
+## Repository Layout
+
+```text
+escrow_core.blood         Pure finite-state BudgetEscrow + Outbox core & WASM C-ABI exports
+escrow_core_tests.blood   Exhaustive pkg/verify model-checking proof (Proof.Proved)
+audit_jcs.blood           RFC 8785 (JCS) canonicalizer + SHA-256 hash-chain receipts
+branch_store.blood        SQLite MVCC staging, 3-way diff, OCC, BudgetEscrow, Outbox
+mcp_gateway.blood         12-tool MCP gateway using std.SecureMap for untrusted input
+main.blood                Operator CLI & NDJSON MCP stdio server
+gateway_tests.blood       Swarm conflict, zero-secret, epoch, delivery, and MCP tests
+storage_smoke_tests.blood Compile-time provide smoke tests (mcp, sql.sqlite.Memory, SecureMap)
+wasm-host/                Zero-dependency EscrowPolicy JS wrapper & tests
+courier/                  External Go 1.27.5 Outbox Courier (--dry-run, --watch, tests)
+examples/swarm-demo.sh    End-to-end 3-agent swarm + courier + zero-secret DB demo
+.github/workflows/ci.yml  GitHub Actions CI (Blood 0.0.29, lld, Node 24, Go 1.27.5)
+```
+
+---
+
+## Security Model & Boundaries
+
+- **Pre-alpha compiler caution:** Live TLS and secret handling are intentionally kept outside Blood in the Go `1.27.5` `txland-courier` (or via `crypto.awslc` + `tls.awslc` if extended in-process). Never run live tokens in `--dev` builds.
+- **No dynamic effect handlers:** Blood resolves `needs`/`provide` statically at compile time. Tests swap providers (`sql.sqlite.Memory`, `std.sys.Clock.Fixed`, `std.sys.Random.Fixed`) at build time; runtime branch isolation is enforced explicitly in SQLite via `branch_id`.
+
+## License
+
+[Apache-2.0](LICENSE)

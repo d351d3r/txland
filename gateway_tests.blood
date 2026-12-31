@@ -185,3 +185,30 @@ test "mcp gateway end-to-end session over JSON-RPC" {
         assert r_verify[0].contains("\\\"valid\\\":true")
     }
 }
+
+test "mcp status and list_branches report accurate budget and branch state" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        store_init(80i64)?
+        let gw = Gateway.new()?
+        let _ = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"txland-test\",\"version\":\"1.0\"}}}")
+        let _ = gw.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+        let r_list = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert r_list[0].contains("txland_status")
+        assert r_list[0].contains("txland_list_branches")
+
+        let _ = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_fork\",\"arguments\":{\"name\":\"status-agent\",\"secret_ref\":\"{{SECRET_ST}}\"}}}")
+        let _ = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_stage_outbox\",\"arguments\":{\"branch_id\":1,\"idempotency_key\":\"st-1\",\"method\":\"POST\",\"target_url\":\"https://api.example/op\",\"secret_ref\":\"{{SECRET_ST}}\",\"cost\":25}}}")
+
+        let r_status = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_status\",\"arguments\":{}}}")
+        assert r_status[0].contains("\\\"total_budget\\\":80")
+        assert r_status[0].contains("\\\"reserved_total\\\":25")
+        assert r_status[0].contains("\\\"remaining_budget\\\":55")
+        assert r_status[0].contains("\\\"open_branches\\\":1")
+        assert r_status[0].contains("\\\"audit_valid\\\":true")
+
+        let r_branches = gw.handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"txland_list_branches\",\"arguments\":{}}}")
+        assert r_branches[0].contains("status-agent")
+        assert r_branches[0].contains("{{SECRET_ST}}")
+    }
+}

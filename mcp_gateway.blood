@@ -1,7 +1,7 @@
 namespace txland
 
 // MCP gateway exposing txland's MVCC staging, BudgetEscrow, Credential-Free Outbox,
-// lease epoch rotation, and RFC 8785 JCS audit log as 10 standard MCP tools over mcp.Session.
+// lease epoch rotation, status inspection, and RFC 8785 JCS audit log as 12 standard MCP tools.
 // All untrusted tool arguments are extracted into std.SecureMap<str, str> (SipHash-keyed).
 
 priv fn parse_args_secure(raw: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
@@ -54,6 +54,16 @@ priv fn opt_i64(args: std.SecureMap<str, str>, key: str, fallback: i64) -> i64 f
 
 pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "txland_status",
+            "Inspect global budget escrow, main version, lease epoch, open branches, pending outbox, and audit chain integrity.",
+            mcp.Schema.empty_object(),
+        ),
+        mcp.Tool.new(
+            "txland_list_branches",
+            "List all branches with phase, base version, lease epoch, reserved budget, and surrogate secret_ref.",
+            mcp.Schema.empty_object(),
+        ),
         mcp.Tool.new(
             "txland_fork",
             "Fork an isolated MVCC staging branch bound to a surrogate secret descriptor ({{SECRET_REF}}).",
@@ -108,7 +118,39 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
 }
 
-priv fn format_diff_json(d: BranchDiff) -> str {
+pub fn format_status_json(s: StoreStatus) -> str {
+    let valid = if s.audit_valid { "true" } else { "false" }
+    "{\"total_budget\":${s.total_budget},\"committed_total\":${s.committed_total},\"reserved_total\":${s.reserved_total},\"remaining_budget\":${s.remaining_budget},\"main_version\":${s.main_version},\"current_epoch\":${s.current_epoch},\"open_branches\":${s.open_branches},\"committed_outbox\":${s.committed_outbox},\"audit_count\":${s.audit_count},\"audit_valid\":$valid}"
+}
+
+pub fn format_branches_json(rows: [BranchInfo]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let n = rows.len()
+    for i in 0..n {
+        if i > 0u64 { out.push_byte(',') }
+        let b = rows[i].clone()
+        out.push_str("{\"branch_id\":")
+        out.push_i64(b.branch_id)
+        out.push_str(",\"name\":")
+        out.push_str(escape_jcs_str(b.name))
+        out.push_str(",\"phase\":")
+        out.push_i64(b.phase)
+        out.push_str(",\"base_version\":")
+        out.push_i64(b.base_version)
+        out.push_str(",\"lease_epoch\":")
+        out.push_i64(b.lease_epoch)
+        out.push_str(",\"reserved_budget\":")
+        out.push_i64(b.reserved_budget)
+        out.push_str(",\"secret_ref\":")
+        out.push_str(escape_jcs_str(b.secret_ref))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn format_diff_json(d: BranchDiff) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"branch_id\":")
     out.push_i64(d.branch_id)
@@ -155,6 +197,8 @@ priv fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, st
     }
     let res: Result<str, TxError> = try {
         match call.name {
+            "txland_status" => format_status_json(store_status()?),
+            "txland_list_branches" => format_branches_json(store_list_branches()?),
             "txland_fork" => {
                 let name = req_str(args, "name")?
                 let sref = req_str(args, "secret_ref")?
@@ -195,11 +239,7 @@ priv fn dispatch_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, st
                 let oid = store_stage_outbox(bid, spec)?
                 "{\"outbox_id\":$oid,\"status\":\"staged\"}"
             },
-            "txland_diff" => {
-                let bid = req_i64(args, "branch_id")?
-                let diff = store_diff(bid)?
-                format_diff_json(diff)
-            },
+            "txland_diff" => format_diff_json(store_diff(req_i64(args, "branch_id")?)?),
             "txland_commit" => {
                 let bid = req_i64(args, "branch_id")?
                 let r = store_commit(bid)?
@@ -234,7 +274,7 @@ pub struct Gateway {
 }
 
 pub fn Gateway.new() -> Gateway fails { mcp.Error } {
-    let cfg = mcp.Session.Config.new("txland", "0.3.0")
+    let cfg = mcp.Session.Config.new("txland", "0.1.0")
     let cat = build_catalog()?
     let session = mcp.Session.new(cfg, cat)?
     Gateway { session: session }

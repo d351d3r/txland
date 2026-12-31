@@ -530,3 +530,57 @@ pub fn store_audit_verify() -> bool needs { sql.Db } fails { TxError } {
     let rows = store_audit_list()?
     verify_receipt_chain(rows)
 }
+
+@derive(Eq, Show)
+pub struct StoreStatus {
+    pub total_budget: i64,
+    pub committed_total: i64,
+    pub reserved_total: i64,
+    pub remaining_budget: i64,
+    pub main_version: i64,
+    pub current_epoch: i64,
+    pub open_branches: i64,
+    pub committed_outbox: i64,
+    pub audit_count: i64,
+    pub audit_valid: bool,
+}
+
+pub fn store_list_branches() -> Vec<BranchInfo> needs { sql.Db } fails { TxError } {
+    sql.query_as<BranchInfo>(
+        "SELECT branch_id, name, phase, base_version, lease_epoch, reserved_budget, secret_ref FROM branches ORDER BY branch_id",
+        [],
+    ) catch { e => fail map_sql_err(e) }
+}
+
+pub fn store_status() -> StoreStatus needs { sql.Db } fails { TxError } {
+    let total_budget = scalar_i64("SELECT total_budget FROM txland_meta WHERE id = 1", [])?
+    let committed_total = scalar_i64("SELECT committed_total FROM txland_meta WHERE id = 1", [])?
+    let main_version = scalar_i64("SELECT main_version FROM txland_meta WHERE id = 1", [])?
+    let current_epoch = scalar_i64("SELECT current_epoch FROM txland_meta WHERE id = 1", [])?
+    let reserved_total = scalar_i64(
+        "SELECT COALESCE(SUM(reserved_budget), 0) FROM branches WHERE phase = ?",
+        [.Int(BR_PHASE_OPEN)],
+    )?
+    let open_branches = scalar_i64(
+        "SELECT COUNT(*) FROM branches WHERE phase = ?",
+        [.Int(BR_PHASE_OPEN)],
+    )?
+    let committed_outbox = scalar_i64(
+        "SELECT COUNT(*) FROM outbox_entries WHERE status = 'committed'",
+        [],
+    )?
+    let receipts = store_audit_list()?
+    let audit_valid = verify_receipt_chain(receipts)
+    StoreStatus {
+        total_budget: total_budget,
+        committed_total: committed_total,
+        reserved_total: reserved_total,
+        remaining_budget: total_budget - committed_total - reserved_total,
+        main_version: main_version,
+        current_epoch: current_epoch,
+        open_branches: open_branches,
+        committed_outbox: committed_outbox,
+        audit_count: receipts.len().to_i64(),
+        audit_valid: audit_valid,
+    }
+}

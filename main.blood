@@ -1,8 +1,16 @@
 namespace txland
 
+pub const TXLAND_VERSION: str = "0.1.0"
+
 @derive(Copy)
 priv enum CliCmd {
     Serve,
+    Status,
+    Branches,
+    Diff { branch_id: i64 },
+    Commit { branch_id: i64 },
+    Rollback { branch_id: i64 },
+    AuditVerify,
     OutboxPending,
     OutboxMarkDelivered { id: i64, status: i64 },
 }
@@ -84,18 +92,60 @@ priv fn run_outbox_pending(budget: i64) needs { sql.Db, std.sys.Stdio } fails { 
     }
 }
 
-priv fn run_outbox_mark_delivered(budget: i64, id: i64, status: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { TxError, std.sys.IoError } {
-    store_init(budget)?
-    let r = store_outbox_mark_delivered(id, status)?
-    let line = "{\"delivered\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}\n"
-    std.sys.Stdio.write_out(line)?
-}
-
-priv fn run_cmd(cmd: CliCmd, budget: i64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { TxError, mcp.Error, std.sys.IoError } {
+priv fn run_cmd(cmd: CliCmd, budget: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { TxError, mcp.Error, std.sys.IoError } {
     match cmd {
-        .Serve => run_stdio_loop(budget)?,
-        .OutboxPending => run_outbox_pending(budget)?,
-        .OutboxMarkDelivered { id, status } => run_outbox_mark_delivered(budget, id, status)?,
+        .Serve => {
+            run_stdio_loop(budget)?
+            true
+        },
+        .Status => {
+            store_init(budget)?
+            let line = format_status_json(store_status()?)
+            std.sys.Stdio.write_out("$line\n")?
+            true
+        },
+        .Branches => {
+            store_init(budget)?
+            let line = format_branches_json(store_list_branches()?)
+            std.sys.Stdio.write_out("$line\n")?
+            true
+        },
+        .Diff { branch_id } => {
+            store_init(budget)?
+            let line = format_diff_json(store_diff(branch_id)?)
+            std.sys.Stdio.write_out("$line\n")?
+            true
+        },
+        .Commit { branch_id } => {
+            store_init(budget)?
+            let r = store_commit(branch_id)?
+            std.sys.Stdio.write_out("{\"committed\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}\n")?
+            true
+        },
+        .Rollback { branch_id } => {
+            store_init(budget)?
+            let r = store_rollback(branch_id)?
+            std.sys.Stdio.write_out("{\"rolled_back\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}\n")?
+            true
+        },
+        .AuditVerify => {
+            store_init(budget)?
+            let valid = store_audit_verify()?
+            let rows = store_audit_list()?
+            let ok_str = if valid { "true" } else { "false" }
+            std.sys.Stdio.write_out("{\"valid\":$ok_str,\"count\":${rows.len()}}\n")?
+            valid
+        },
+        .OutboxPending => {
+            run_outbox_pending(budget)?
+            true
+        },
+        .OutboxMarkDelivered { id, status } => {
+            store_init(budget)?
+            let r = store_outbox_mark_delivered(id, status)?
+            std.sys.Stdio.write_out("{\"delivered\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}\n")?
+            true
+        },
     }
 }
 
@@ -112,6 +162,25 @@ priv fn parse_cli_i64(raw: str, label: str) -> i64 needs { std.sys.Stdio } fails
     }
 }
 
+priv fn exit_bad_arg(e: TxError) -> u8 {
+    match e {
+        TxError.SqlFailed { .. } => 2u8,
+        TxError.NotFound => 2u8,
+        TxError.NotOpen => 2u8,
+        TxError.BudgetExceeded => 2u8,
+        TxError.StaleBranch => 2u8,
+        TxError.InvalidSecretRef => 2u8,
+        TxError.DuplicateIdempotencyKey => 2u8,
+    }
+}
+
+priv fn print_help() -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("txland $TXLAND_VERSION — transactional MCP gateway for AI agents\n\nusage: txland [--db PATH] [--budget N] [command]\n\ncommands:\n  serve                               Run MCP JSON-RPC server over stdio (default)\n  status                              Print global budget, epoch, and audit summary\n  branches                            List all staging branches\n  diff <branch_id>                    Print 3-way diff for a branch\n  commit <branch_id>                  Atomically land a conflict-free branch\n  rollback <branch_id>                Roll back a branch and release reserved budget\n  audit-verify                        Verify RFC 8785 JCS + SHA-256 receipt chain\n  outbox-pending                      Emit committed outbox rows as NDJSON\n  outbox-mark-delivered <id> <status> Mark outbox entry delivered with audit receipt\n  --version, -V                       Print version\n  --help, -h                          Print this help\n") catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -123,49 +192,57 @@ pub fn main() -> u8 {
         loop {
             if i >= an { break }
             let a = args[i].clone()
-            if a == "--budget" && i + 1u64 < an {
-                budget = parse_cli_i64(args[i + 1u64], "--budget") catch {
-                    TxError.SqlFailed { .. } => return 2u8,
-                    TxError.NotFound => return 2u8,
-                    TxError.NotOpen => return 2u8,
-                    TxError.BudgetExceeded => return 2u8,
-                    TxError.StaleBranch => return 2u8,
-                    TxError.InvalidSecretRef => return 2u8,
-                    TxError.DuplicateIdempotencyKey => return 2u8,
+            if a == "--version" || a == "-V" {
+                let _ = std.sys.Stdio.write_out("txland $TXLAND_VERSION\n") catch {
+                    std.sys.IoError { .. } => return 1u8,
                 }
+                return 0u8
+            } else if a == "--help" || a == "-h" {
+                return print_help()
+            } else if a == "--budget" && i + 1u64 < an {
+                budget = parse_cli_i64(args[i + 1u64], "--budget") catch { e => return exit_bad_arg(e) }
                 i += 2u64
             } else if a == "--db" && i + 1u64 < an {
                 db_path = .Some(args[i + 1u64].clone())
                 i += 2u64
+            } else if a == "serve" {
+                cmd = .Serve
+                i += 1u64
+            } else if a == "status" {
+                cmd = .Status
+                i += 1u64
+            } else if a == "branches" {
+                cmd = .Branches
+                i += 1u64
+            } else if a == "diff" && i + 1u64 < an {
+                let bid = parse_cli_i64(args[i + 1u64], "branch_id") catch { e => return exit_bad_arg(e) }
+                cmd = .Diff { branch_id: bid }
+                i += 2u64
+            } else if a == "commit" && i + 1u64 < an {
+                let bid = parse_cli_i64(args[i + 1u64], "branch_id") catch { e => return exit_bad_arg(e) }
+                cmd = .Commit { branch_id: bid }
+                i += 2u64
+            } else if a == "rollback" && i + 1u64 < an {
+                let bid = parse_cli_i64(args[i + 1u64], "branch_id") catch { e => return exit_bad_arg(e) }
+                cmd = .Rollback { branch_id: bid }
+                i += 2u64
+            } else if a == "audit-verify" {
+                cmd = .AuditVerify
+                i += 1u64
             } else if a == "outbox-pending" {
                 cmd = .OutboxPending
                 i += 1u64
             } else if a == "outbox-mark-delivered" && i + 2u64 < an {
-                let id = parse_cli_i64(args[i + 1u64], "outbox-id") catch {
-                    TxError.SqlFailed { .. } => return 2u8,
-                    TxError.NotFound => return 2u8,
-                    TxError.NotOpen => return 2u8,
-                    TxError.BudgetExceeded => return 2u8,
-                    TxError.StaleBranch => return 2u8,
-                    TxError.InvalidSecretRef => return 2u8,
-                    TxError.DuplicateIdempotencyKey => return 2u8,
-                }
-                let status = parse_cli_i64(args[i + 2u64], "http-status") catch {
-                    TxError.SqlFailed { .. } => return 2u8,
-                    TxError.NotFound => return 2u8,
-                    TxError.NotOpen => return 2u8,
-                    TxError.BudgetExceeded => return 2u8,
-                    TxError.StaleBranch => return 2u8,
-                    TxError.InvalidSecretRef => return 2u8,
-                    TxError.DuplicateIdempotencyKey => return 2u8,
-                }
+                let id = parse_cli_i64(args[i + 1u64], "outbox-id") catch { e => return exit_bad_arg(e) }
+                let status = parse_cli_i64(args[i + 2u64], "http-status") catch { e => return exit_bad_arg(e) }
                 cmd = .OutboxMarkDelivered { id: id, status: status }
                 i += 3u64
             } else {
-                i += 1u64
+                std.sys.Stdio.eprintln("txland: unknown argument: $a")
+                return 2u8
             }
         }
-        let ok: Option<()> = match db_path {
+        let ok: Option<bool> = match db_path {
             .Some(path) => try {
                 provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
                     run_cmd(cmd, budget)?
@@ -177,6 +254,10 @@ pub fn main() -> u8 {
                 }
             },
         }
-        if ok.is_some() { 0u8 } else { 1u8 }
+        match ok {
+            .Some(true) => 0u8,
+            .Some(false) => 1u8,
+            .None => 1u8,
+        }
     }
 }

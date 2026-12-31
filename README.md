@@ -85,7 +85,7 @@ Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — bu
   - `./dist/txland --db <path> outbox-mark-delivered <id> <http_status>` — marks delivery and appends an RFC 8785 JCS + `SHA-256` `deliver:<status>` audit receipt.
 - **Node 24 WASM host harness** (`wasm-host/escrow_wasm_test.mjs`):
   - `node --test wasm-host/escrow_wasm_test.mjs` -> **`2/2 pass`** (budget conservation, single finality, `NoStaleAdmit`, epoch expiration against `dist/escrow_core.wasm`).
-- **Go 1.24.4 Outbox Courier** (`courier/`):
+- **Go 1.27.5 Outbox Courier** (`courier/`):
   - Resolves `{{SECRET_REF}}` strictly outside Blood memory, executes HTTP with `Authorization: Bearer` + `Idempotency-Key`, and marks delivery back in `txland`.
   - `cd courier && go test -v ./...` -> **`PASS`** (proves exact delivery, idempotent rerun with 0 duplicates, `audit_verify` `valid:true count:3`, and **0 raw secret bytes** anywhere in the SQLite DB file).
 - **Suite:** `blood check` (`ok`), `blood test` (`10/10 passed`, `Proof.Proved` intact).

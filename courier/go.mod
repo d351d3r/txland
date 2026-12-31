@@ -1,3 +1,3 @@
 module github.com/d351d3r/txland/courier
 
-go 1.24.4
+go 1.27.5

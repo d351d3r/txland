@@ -1,0 +1,270 @@
+namespace txland
+
+// Pure, zero-I/O, zero-string finite-state core for BudgetEscrow + Outbox finality.
+// Compiles both natively (for pkg/verify exhaustive checking) and to wasm32-unknown-unknown.
+
+pub const PHASE_IDLE: u8 = 0u8
+pub const PHASE_OPEN: u8 = 1u8
+pub const PHASE_COMMITTED: u8 = 2u8
+pub const PHASE_ROLLED_BACK: u8 = 3u8
+
+pub const MAX_MAIN_VERSION: u8 = 3u8
+pub const MAX_LEASE_EPOCH: u8 = 2u8
+
+@repr(C)
+@derive(Eq, Ord, Hash, Copy)
+pub struct BranchSlot {
+    pub phase: u8,
+    pub base_version: u8,
+    pub lease_epoch: u8,
+    pub reserved: u8,
+    pub outbox_count: u8,
+    // Surrogate secret handle ID only; raw secret bytes never enter staging state.
+    pub secret_ref: u8,
+}
+
+pub fn branch_idle() -> BranchSlot {
+    BranchSlot {
+        phase: PHASE_IDLE,
+        base_version: 0u8,
+        lease_epoch: 0u8,
+        reserved: 0u8,
+        outbox_count: 0u8,
+        secret_ref: 0u8,
+    }
+}
+
+@repr(C)
+@derive(Eq, Ord, Hash, Copy)
+pub struct EscrowState {
+    pub total_budget: u8,
+    pub committed_total: u8,
+    pub committed_outbox: u8,
+    pub main_version: u8,
+    pub current_epoch: u8,
+    pub b0: BranchSlot,
+    pub b1: BranchSlot,
+}
+
+pub fn escrow_init(total_budget: u8) -> EscrowState {
+    EscrowState {
+        total_budget: total_budget,
+        committed_total: 0u8,
+        committed_outbox: 0u8,
+        main_version: 0u8,
+        current_epoch: 0u8,
+        b0: branch_idle(),
+        b1: branch_idle(),
+    }
+}
+
+pub fn get_branch(s: EscrowState, id: u8) -> BranchSlot {
+    if id == 0u8 { s.b0 } else { s.b1 }
+}
+
+pub fn set_branch(s: EscrowState, id: u8, b: BranchSlot) -> EscrowState {
+    if id == 0u8 {
+        EscrowState {
+            total_budget: s.total_budget,
+            committed_total: s.committed_total,
+            committed_outbox: s.committed_outbox,
+            main_version: s.main_version,
+            current_epoch: s.current_epoch,
+            b0: b,
+            b1: s.b1,
+        }
+    } else {
+        EscrowState {
+            total_budget: s.total_budget,
+            committed_total: s.committed_total,
+            committed_outbox: s.committed_outbox,
+            main_version: s.main_version,
+            current_epoch: s.current_epoch,
+            b0: s.b0,
+            b1: b,
+        }
+    }
+}
+
+pub fn reserved_total(s: EscrowState) -> u8 {
+    s.b0.reserved + s.b1.reserved
+}
+
+pub fn fork_branch(s: EscrowState, id: u8, secret_ref: u8) -> Option<EscrowState> {
+    if id > 1u8 { return .None }
+    let b = get_branch(s, id)
+    if b.phase != PHASE_IDLE { return .None }
+    let next = BranchSlot {
+        phase: PHASE_OPEN,
+        base_version: s.main_version,
+        lease_epoch: s.current_epoch,
+        reserved: 0u8,
+        outbox_count: 0u8,
+        secret_ref: secret_ref,
+    }
+    .Some(set_branch(s, id, next))
+}
+
+pub fn reserve_budget(s: EscrowState, id: u8, amount: u8) -> Option<EscrowState> {
+    if id > 1u8 || amount == 0u8 { return .None }
+    let b = get_branch(s, id)
+    if b.phase != PHASE_OPEN { return .None }
+    let used: u16 = s.committed_total.to_u16() + reserved_total(s).to_u16() + amount.to_u16()
+    if used > s.total_budget.to_u16() { return .None }
+    let next = BranchSlot {
+        phase: b.phase,
+        base_version: b.base_version,
+        lease_epoch: b.lease_epoch,
+        reserved: b.reserved + amount,
+        outbox_count: b.outbox_count,
+        secret_ref: b.secret_ref,
+    }
+    .Some(set_branch(s, id, next))
+}
+
+pub fn stage_outbox(s: EscrowState, id: u8) -> Option<EscrowState> {
+    if id > 1u8 { return .None }
+    let b = get_branch(s, id)
+    if b.phase != PHASE_OPEN { return .None }
+    if b.outbox_count >= b.reserved { return .None }
+    let next = BranchSlot {
+        phase: b.phase,
+        base_version: b.base_version,
+        lease_epoch: b.lease_epoch,
+        reserved: b.reserved,
+        outbox_count: b.outbox_count + 1u8,
+        secret_ref: b.secret_ref,
+    }
+    .Some(set_branch(s, id, next))
+}
+
+pub fn commit_branch(s: EscrowState, id: u8) -> Option<EscrowState> {
+    if id > 1u8 { return .None }
+    let b = get_branch(s, id)
+    if b.phase != PHASE_OPEN { return .None }
+    // NoStaleAdmit: OCC/CAS check against main_version and current lease epoch.
+    if b.base_version != s.main_version { return .None }
+    if b.lease_epoch != s.current_epoch { return .None }
+    if b.reserved == 0u8 { return .None }
+    if s.main_version >= MAX_MAIN_VERSION { return .None }
+    let done = BranchSlot {
+        phase: PHASE_COMMITTED,
+        base_version: b.base_version,
+        lease_epoch: b.lease_epoch,
+        reserved: 0u8,
+        outbox_count: b.outbox_count,
+        secret_ref: b.secret_ref,
+    }
+    let updated = set_branch(s, id, done)
+    .Some(EscrowState {
+        total_budget: updated.total_budget,
+        committed_total: updated.committed_total + b.reserved,
+        committed_outbox: updated.committed_outbox + b.outbox_count,
+        main_version: updated.main_version + 1u8,
+        current_epoch: updated.current_epoch,
+        b0: updated.b0,
+        b1: updated.b1,
+    })
+}
+
+pub fn rollback_branch(s: EscrowState, id: u8) -> Option<EscrowState> {
+    if id > 1u8 { return .None }
+    let b = get_branch(s, id)
+    if b.phase != PHASE_OPEN { return .None }
+    let done = BranchSlot {
+        phase: PHASE_ROLLED_BACK,
+        base_version: b.base_version,
+        lease_epoch: b.lease_epoch,
+        reserved: 0u8,
+        outbox_count: 0u8,
+        secret_ref: 0u8,
+    }
+    .Some(set_branch(s, id, done))
+}
+
+pub fn advance_epoch(s: EscrowState) -> Option<EscrowState> {
+    if s.current_epoch >= MAX_LEASE_EPOCH { return .None }
+    .Some(EscrowState {
+        total_budget: s.total_budget,
+        committed_total: s.committed_total,
+        committed_outbox: s.committed_outbox,
+        main_version: s.main_version,
+        current_epoch: s.current_epoch + 1u8,
+        b0: s.b0,
+        b1: s.b1,
+    })
+}
+
+// WASM C-ABI policy exports (pure, stateless, caller owns EscrowState).
+// Returns 1 on admitted transition (writing updated state to `mut state`), 0 on refusal.
+
+@export("txland_escrow_init")
+pub fn wasm_escrow_init(mut state: EscrowState, total_budget: u8) -> i32 {
+    state = escrow_init(total_budget)
+    1
+}
+
+@export("txland_escrow_fork")
+pub fn wasm_escrow_fork(mut state: EscrowState, id: u8, secret_ref: u8) -> i32 {
+    if fork_branch(state, id, secret_ref) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_reserve")
+pub fn wasm_escrow_reserve(mut state: EscrowState, id: u8, amount: u8) -> i32 {
+    if reserve_budget(state, id, amount) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_stage_outbox")
+pub fn wasm_escrow_stage_outbox(mut state: EscrowState, id: u8) -> i32 {
+    if stage_outbox(state, id) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_commit")
+pub fn wasm_escrow_commit(mut state: EscrowState, id: u8) -> i32 {
+    if commit_branch(state, id) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_rollback")
+pub fn wasm_escrow_rollback(mut state: EscrowState, id: u8) -> i32 {
+    if rollback_branch(state, id) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_advance_epoch")
+pub fn wasm_escrow_advance_epoch(mut state: EscrowState) -> i32 {
+    if advance_epoch(state) is .Some(next) {
+        state = next
+        1
+    } else {
+        0
+    }
+}
+
+@export("txland_escrow_can_commit")
+pub fn wasm_escrow_can_commit(state: EscrowState, id: u8) -> i32 {
+    if commit_branch(state, id) is .Some(_) { 1 } else { 0 }
+}

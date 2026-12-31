@@ -1,0 +1,35 @@
+namespace txland
+
+test "mcp catalog and line framer smoke" {
+    let cat = mcp.Catalog.new()?
+    assert cat.tools().len() == 0u64
+    let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+    assert framer.max_line_bytes() == mcp.DEFAULT_MAX_MESSAGE_BYTES
+}
+
+test "sqlite memory outbox staging with compile-time provide" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let _ = sql.exec(
+            "CREATE TABLE outbox (branch_id INTEGER, seq INTEGER, secret_ref TEXT, status TEXT)",
+            [],
+        )?
+        let inserted = sql.exec(
+            "INSERT INTO outbox (branch_id, seq, secret_ref, status) VALUES (?, ?, ?, ?)",
+            [.Int(1i64), .Int(1i64), .Text("{{SECRET_STRIPE_TEST}}"), .Text("staged")],
+        )?
+        assert inserted == 1i64
+        let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM outbox WHERE status = 'staged'", [])?
+        assert n == 1i64
+    }
+}
+
+test "untrusted mcp args stored in SecureMap" {
+    provide { std.sys.Random.Fixed } {
+        let args: std.SecureMap<str, str> = std.SecureMap.new()?
+        args.insert("branch_id", "br-001")
+        args.insert("secret_ref", "{{SECRET_REF_1}}")
+        assert args.len() == 2u64
+        assert args.contains_str("branch_id")
+        assert args.get_cloned_str("secret_ref") == .Some("{{SECRET_REF_1}}")
+    }
+}

@@ -1,0 +1,139 @@
+namespace txland
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum EscrowAct {
+    Fork { id: u8 },
+    Reserve { id: u8, amount: u8 },
+    StageOutbox { id: u8 },
+    Commit { id: u8 },
+    Rollback { id: u8 },
+    AdvanceEpoch,
+}
+
+@derive(Copy)
+pub struct EscrowModel {
+    pub budget: u8,
+}
+
+impl verify.Named<EscrowAct> for EscrowModel {
+    fn action_name(_m: Self, a: EscrowAct) -> str {
+        match a {
+            EscrowAct.Fork { id } => "fork ${id}",
+            EscrowAct.Reserve { id, amount } => "reserve ${id} +${amount}",
+            EscrowAct.StageOutbox { id } => "stage_outbox ${id}",
+            EscrowAct.Commit { id } => "commit ${id}",
+            EscrowAct.Rollback { id } => "rollback ${id}",
+            EscrowAct.AdvanceEpoch => "advance_epoch",
+        }
+    }
+}
+
+fn slot_invariants_ok(b: BranchSlot) -> bool {
+    if b.phase == PHASE_IDLE {
+        return b.reserved == 0u8 && b.outbox_count == 0u8
+    }
+    if b.phase == PHASE_OPEN {
+        return b.outbox_count <= b.reserved
+    }
+    if b.phase == PHASE_COMMITTED {
+        return b.reserved == 0u8
+    }
+    if b.phase == PHASE_ROLLED_BACK {
+        return b.reserved == 0u8 && b.outbox_count == 0u8 && b.secret_ref == 0u8
+    }
+    false
+}
+
+impl verify.Model<EscrowState, EscrowAct> for EscrowModel {
+    fn init(m: Self, mut out: Vec<EscrowState>) {
+        out.push(escrow_init(m.budget))
+    }
+
+    fn actions(_m: Self, s: EscrowState, mut out: Vec<EscrowAct>) {
+        for id: u8 in 0..2 {
+            let b = get_branch(s, id)
+            if b.phase == PHASE_IDLE {
+                out.push(EscrowAct.Fork { id: id })
+            } else if b.phase == PHASE_OPEN {
+                if reserve_budget(s, id, 1u8) is .Some(_) {
+                    out.push(EscrowAct.Reserve { id: id, amount: 1u8 })
+                }
+                if stage_outbox(s, id) is .Some(_) {
+                    out.push(EscrowAct.StageOutbox { id: id })
+                }
+                if commit_branch(s, id) is .Some(_) {
+                    out.push(EscrowAct.Commit { id: id })
+                }
+                out.push(EscrowAct.Rollback { id: id })
+            }
+        }
+        if advance_epoch(s) is .Some(_) {
+            out.push(EscrowAct.AdvanceEpoch)
+        }
+    }
+
+    fn step(_m: Self, s: EscrowState, a: EscrowAct) -> Option<EscrowState> {
+        match a {
+            EscrowAct.Fork { id } => fork_branch(s, id, id + 1u8),
+            EscrowAct.Reserve { id, amount } => reserve_budget(s, id, amount),
+            EscrowAct.StageOutbox { id } => stage_outbox(s, id),
+            EscrowAct.Commit { id } => commit_branch(s, id),
+            EscrowAct.Rollback { id } => rollback_branch(s, id),
+            EscrowAct.AdvanceEpoch => advance_epoch(s),
+        }
+    }
+
+    fn check(_m: Self, s: EscrowState, mut broken: Vec<verify.FailureId>) {
+        // 1. Budget conservation: committed + reserved <= total_budget
+        let used: u16 = s.committed_total.to_u16() + reserved_total(s).to_u16()
+        if used > s.total_budget.to_u16() {
+            broken.push(verify.FailureId.invariant("escrow", .Custom("budget-overflow")))
+        }
+        // 2. Single finality & slot cleanliness (zero active reserve after commit/rollback)
+        if !slot_invariants_ok(s.b0) || !slot_invariants_ok(s.b1) {
+            broken.push(verify.FailureId.invariant("escrow", .Custom("slot-invariant")))
+        }
+        // 3. Outbox consistency: committed outbox entries never exceed committed budget
+        if s.committed_outbox > s.committed_total {
+            broken.push(verify.FailureId.invariant("escrow", .Custom("outbox-exceeds-committed")))
+        }
+        // 4. Version monotonicity bound
+        if s.main_version > MAX_MAIN_VERSION {
+            broken.push(verify.FailureId.invariant("escrow", .Custom("version-overflow")))
+        }
+    }
+}
+
+test "escrow model proved exhaustively" {
+    let sp = verify.spec<EscrowModel, EscrowState, EscrowAct>(EscrowModel { budget: 2u8 })
+    let found = sp.try_explore(.{ name: "escrow" })
+    let assert .Proved { stats: .Graph { states, edges, depth, .. } } = found.verdict
+    assert states > 0u64
+    assert edges > 0u64
+    assert depth > 0u32
+    let _ = dbg(states)
+    let _ = dbg(edges)
+    let _ = dbg(depth)
+}
+
+test "escrow rejects stale commit (NoStaleAdmit)" {
+    let s0 = escrow_init(2u8)
+    let .Some(s1) = fork_branch(s0, 0u8, 10u8) else { assert false }
+    let .Some(s2) = fork_branch(s1, 1u8, 20u8) else { assert false }
+    let .Some(s3) = reserve_budget(s2, 0u8, 1u8) else { assert false }
+    let .Some(s4) = reserve_budget(s3, 1u8, 1u8) else { assert false }
+    let .Some(s5) = stage_outbox(s4, 0u8) else { assert false }
+    // Branch 0 commits, bumping main_version 0 -> 1.
+    let .Some(s6) = commit_branch(s5, 0u8) else { assert false }
+    assert s6.main_version == 1u8
+    assert s6.committed_total == 1u8
+    assert s6.committed_outbox == 1u8
+    // Branch 0 cannot double-commit.
+    assert commit_branch(s6, 0u8).is_none()
+    // Branch 1 still has base_version == 0 != 1: stale admit must be refused.
+    assert commit_branch(s6, 1u8).is_none()
+    // Rollback releases branch 1's reserved budget and clears surrogate secret_ref.
+    let .Some(s7) = rollback_branch(s6, 1u8) else { assert false }
+    assert reserved_total(s7) == 0u8
+    assert s7.b1.secret_ref == 0u8
+}

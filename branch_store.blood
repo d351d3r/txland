@@ -197,7 +197,7 @@ pub fn is_valid_secret_ref(s: str) -> bool {
     s.len() > 4u64 && s.starts_with("{{") && s.ends_with("}}")
 }
 
-pub fn store_init(total_budget: i64) needs { sql.Db, std.sys.Clock } fails { TxError } {
+pub fn store_init(total_budget: i64) needs { sql.Db } fails { TxError } {
     exec_sql(
         "CREATE TABLE IF NOT EXISTS txland_meta (id INTEGER PRIMARY KEY CHECK (id = 1), total_budget INTEGER NOT NULL, committed_total INTEGER NOT NULL, main_version INTEGER NOT NULL, current_epoch INTEGER NOT NULL)",
         [],
@@ -337,21 +337,23 @@ pub fn store_kv_delete(branch_id: i64, key: str) needs { sql.Db } fails { TxErro
     )?
 }
 
-pub fn store_stage_outbox(
-    branch_id: i64,
-    idempotency_key: str,
-    method: str,
-    target_url: str,
-    secret_ref: str,
-    payload_json: str,
-    cost: i64,
-) -> i64 needs { sql.Db } fails { TxError } {
-    if cost < 0i64 { fail .BudgetExceeded }
-    if !is_valid_secret_ref(secret_ref) { fail .InvalidSecretRef }
+@derive(Eq, Show)
+pub struct OutboxSpec {
+    pub idempotency_key: str,
+    pub method: str,
+    pub target_url: str,
+    pub secret_ref: str,
+    pub payload_json: str,
+    pub cost: i64,
+}
+
+pub fn store_stage_outbox(branch_id: i64, spec: OutboxSpec) -> i64 needs { sql.Db } fails { TxError } {
+    if spec.cost < 0i64 { fail .BudgetExceeded }
+    if !is_valid_secret_ref(spec.secret_ref) { fail .InvalidSecretRef }
     let info = require_open_branch(branch_id)?
     let dup = scalar_i64(
         "SELECT COUNT(*) FROM outbox_entries WHERE idempotency_key = ?",
-        [.Text(idempotency_key.clone())],
+        [.Text(spec.idempotency_key.clone())],
     )?
     if dup > 0i64 { fail .DuplicateIdempotencyKey }
     let total_budget = scalar_i64("SELECT total_budget FROM txland_meta WHERE id = 1", [])?
@@ -360,25 +362,45 @@ pub fn store_stage_outbox(
         "SELECT COALESCE(SUM(reserved_budget), 0) FROM branches WHERE phase = ?",
         [.Int(BR_PHASE_OPEN)],
     )?
-    if committed + reserved + cost > total_budget { fail .BudgetExceeded }
+    if committed + reserved + spec.cost > total_budget { fail .BudgetExceeded }
     exec_sql(
         "INSERT INTO outbox_entries (branch_id, idempotency_key, method, target_url, secret_ref, payload_json, cost, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged')",
         [
             .Int(branch_id),
-            .Text(idempotency_key.clone()),
-            .Text(method.clone()),
-            .Text(target_url.clone()),
-            .Text(secret_ref.clone()),
-            .Text(payload_json.clone()),
-            .Int(cost),
+            .Text(spec.idempotency_key.clone()),
+            .Text(spec.method.clone()),
+            .Text(spec.target_url.clone()),
+            .Text(spec.secret_ref.clone()),
+            .Text(spec.payload_json.clone()),
+            .Int(spec.cost),
         ],
     )?
     let oid = scalar_i64("SELECT last_insert_rowid()", [])?
     exec_sql(
         "UPDATE branches SET reserved_budget = ? WHERE branch_id = ?",
-        [.Int(info.reserved_budget + cost), .Int(branch_id)],
+        [.Int(info.reserved_budget + spec.cost), .Int(branch_id)],
     )?
     oid
+}
+
+pub fn store_outbox_committed() -> Vec<OutboxRow> needs { sql.Db } fails { TxError } {
+    sql.query_as<OutboxRow>(
+        "SELECT id, idempotency_key, method, target_url, secret_ref, payload_json, cost, status FROM outbox_entries WHERE status = 'committed' ORDER BY id",
+        [],
+    ) catch { e => fail map_sql_err(e) }
+}
+
+pub fn store_outbox_mark_delivered(outbox_id: i64, http_status: i64) -> AuditReceipt needs { sql.Db, std.sys.Clock } fails { TxError } {
+    let branch_opt = scalar_opt_i64(
+        "SELECT branch_id FROM outbox_entries WHERE id = ? AND status = 'committed'",
+        [.Int(outbox_id)],
+    )?
+    let .Some(branch_id) = branch_opt else { fail .NotFound }
+    exec_sql(
+        "UPDATE outbox_entries SET status = 'delivered' WHERE id = ? AND status = 'committed'",
+        [.Int(outbox_id)],
+    )?
+    append_receipt(branch_id, "deliver:$http_status", 1i64)?
 }
 
 pub fn store_diff(branch_id: i64) -> BranchDiff needs { sql.Db } fails { TxError } {

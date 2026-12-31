@@ -1,7 +1,10 @@
 namespace txland
 
-pub fn greet() -> str {
-    "hello from txland\n"
+@derive(Copy)
+priv enum CliCmd {
+    Serve,
+    OutboxPending,
+    OutboxMarkDelivered { id: i64, status: i64 },
 }
 
 priv fn write_replies(replies: [str]) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -10,6 +13,15 @@ priv fn write_replies(replies: [str]) needs { std.sys.Stdio } fails { std.sys.Io
         let line = replies[i].clone()
         line.push("\n")
         std.sys.Stdio.write_out(line)?
+    }
+}
+
+priv fn write_outbound_raw(outbound: [mcp.Outbound]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rn = outbound.len()
+    for i in 0..rn {
+        let txt = std.text.from_utf8_slice(outbound[i].bytes.view_of()) catch { std.Malformed { .. } => continue }
+        txt.push("\n")
+        std.sys.Stdio.write_out(txt)?
     }
 }
 
@@ -31,13 +43,7 @@ priv fn run_stdio_loop(budget: i64) needs { sql.Db, std.sys.Clock, std.sys.Rando
                 },
                 .TooLong => {
                     gw.session.reject_oversized()
-                    let outbound = gw.session.take_outbound()
-                    let rn = outbound.len()
-                    for i in 0..rn {
-                        let txt = std.text.from_utf8_slice(outbound[i].bytes.view_of()) catch { std.Malformed { .. } => continue }
-                        txt.push("\n")
-                        std.sys.Stdio.write_out(txt)?
-                    }
+                    write_outbound_raw(gw.session.take_outbound())?
                 },
                 .Empty => {},
             }
@@ -55,23 +61,54 @@ priv fn run_stdio_loop(budget: i64) needs { sql.Db, std.sys.Clock, std.sys.Rando
                     write_replies(replies)?
                     frame.clear()
                 },
-                .NeedMore => {
-                    break
-                },
+                .NeedMore => break,
                 .TooLong { consumed } => {
                     pos += consumed
                     gw.session.reject_oversized()
                     frame.clear()
-                    let outbound = gw.session.take_outbound()
-                    let rn = outbound.len()
-                    for i in 0..rn {
-                        let txt = std.text.from_utf8_slice(outbound[i].bytes.view_of()) catch { std.Malformed { .. } => continue }
-                        txt.push("\n")
-                        std.sys.Stdio.write_out(txt)?
-                    }
+                    write_outbound_raw(gw.session.take_outbound())?
                 },
             }
         }
+    }
+}
+
+priv fn run_outbox_pending(budget: i64) needs { sql.Db, std.sys.Stdio } fails { TxError, std.sys.IoError } {
+    store_init(budget)?
+    let rows = store_outbox_committed()?
+    let n = rows.len()
+    for i in 0..n {
+        let r = rows[i].clone()
+        let line = "{\"id\":${r.id},\"idempotency_key\":${escape_jcs_str(r.idempotency_key)},\"method\":${escape_jcs_str(r.method)},\"target_url\":${escape_jcs_str(r.target_url)},\"secret_ref\":${escape_jcs_str(r.secret_ref)},\"payload_json\":${escape_jcs_str(r.payload_json)},\"cost\":${r.cost}}\n"
+        std.sys.Stdio.write_out(line)?
+    }
+}
+
+priv fn run_outbox_mark_delivered(budget: i64, id: i64, status: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { TxError, std.sys.IoError } {
+    store_init(budget)?
+    let r = store_outbox_mark_delivered(id, status)?
+    let line = "{\"delivered\":true,\"seq\":${r.seq},\"receipt_hash\":${escape_jcs_str(r.receipt_hash)}}\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn run_cmd(cmd: CliCmd, budget: i64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { TxError, mcp.Error, std.sys.IoError } {
+    match cmd {
+        .Serve => run_stdio_loop(budget)?,
+        .OutboxPending => run_outbox_pending(budget)?,
+        .OutboxMarkDelivered { id, status } => run_outbox_mark_delivered(budget, id, status)?,
+    }
+}
+
+priv fn parse_cli_i64(raw: str, label: str) -> i64 needs { std.sys.Stdio } fails { TxError } {
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("txland: invalid integer for $label: $raw")
+            fail TxError.SqlFailed("invalid integer for $label")
+        },
+        std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("txland: integer overflow for $label: $raw")
+            fail TxError.SqlFailed("integer overflow for $label")
+        },
     }
 }
 
@@ -80,17 +117,50 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let budget: i64 = 100i64
         let db_path: Option<str> = .None
+        let cmd: CliCmd = .Serve
         let i: u64 = 0u64
         let an = args.len()
         loop {
             if i >= an { break }
             let a = args[i].clone()
             if a == "--budget" && i + 1u64 < an {
-                budget = std.num.parse_i64(args[i + 1u64]) catch { _ => 100i64 }
+                budget = parse_cli_i64(args[i + 1u64], "--budget") catch {
+                    TxError.SqlFailed { .. } => return 2u8,
+                    TxError.NotFound => return 2u8,
+                    TxError.NotOpen => return 2u8,
+                    TxError.BudgetExceeded => return 2u8,
+                    TxError.StaleBranch => return 2u8,
+                    TxError.InvalidSecretRef => return 2u8,
+                    TxError.DuplicateIdempotencyKey => return 2u8,
+                }
                 i += 2u64
             } else if a == "--db" && i + 1u64 < an {
                 db_path = .Some(args[i + 1u64].clone())
                 i += 2u64
+            } else if a == "outbox-pending" {
+                cmd = .OutboxPending
+                i += 1u64
+            } else if a == "outbox-mark-delivered" && i + 2u64 < an {
+                let id = parse_cli_i64(args[i + 1u64], "outbox-id") catch {
+                    TxError.SqlFailed { .. } => return 2u8,
+                    TxError.NotFound => return 2u8,
+                    TxError.NotOpen => return 2u8,
+                    TxError.BudgetExceeded => return 2u8,
+                    TxError.StaleBranch => return 2u8,
+                    TxError.InvalidSecretRef => return 2u8,
+                    TxError.DuplicateIdempotencyKey => return 2u8,
+                }
+                let status = parse_cli_i64(args[i + 2u64], "http-status") catch {
+                    TxError.SqlFailed { .. } => return 2u8,
+                    TxError.NotFound => return 2u8,
+                    TxError.NotOpen => return 2u8,
+                    TxError.BudgetExceeded => return 2u8,
+                    TxError.StaleBranch => return 2u8,
+                    TxError.InvalidSecretRef => return 2u8,
+                    TxError.DuplicateIdempotencyKey => return 2u8,
+                }
+                cmd = .OutboxMarkDelivered { id: id, status: status }
+                i += 3u64
             } else {
                 i += 1u64
             }
@@ -98,19 +168,15 @@ pub fn main() -> u8 {
         let ok: Option<()> = match db_path {
             .Some(path) => try {
                 provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
-                    run_stdio_loop(budget)?
+                    run_cmd(cmd, budget)?
                 }
             },
             .None => try {
                 provide { sql.sqlite.Memory } {
-                    run_stdio_loop(budget)?
+                    run_cmd(cmd, budget)?
                 }
             },
         }
         if ok.is_some() { 0u8 } else { 1u8 }
     }
-}
-
-test "greets" {
-    assert greet() == "hello from txland\n"
 }

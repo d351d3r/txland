@@ -76,3 +76,20 @@ Transactional **Execution Finality & MVCC Staging Gateway** for AI agents — bu
 ./dist/txland --budget 100                 # in-memory SQLite
 ./dist/txland --db /path/to.db --budget 100 # persistent SQLite
 ```
+
+## Day 3 Verification (2027-01-01, VPS `linux-x86_64`)
+
+- **Zero lint findings:** `blood lint` -> `ok: 0 lint findings` (`OutboxSpec`, explicit error handling, `@derive(Copy)` on `CliCmd`, `txland_advance_epoch` wired as the 10th MCP tool, dead template removed).
+- **Outbox delivery CLI:**
+  - `./dist/txland --db <path> outbox-pending` — emits committed Credential-Free Outbox rows as JSON lines.
+  - `./dist/txland --db <path> outbox-mark-delivered <id> <http_status>` — marks delivery and appends an RFC 8785 JCS + `SHA-256` `deliver:<status>` audit receipt.
+- **Node 24 WASM host harness** (`wasm-host/escrow_wasm_test.mjs`):
+  - `node --test wasm-host/escrow_wasm_test.mjs` -> **`2/2 pass`** (budget conservation, single finality, `NoStaleAdmit`, epoch expiration against `dist/escrow_core.wasm`).
+- **Go 1.24.4 Outbox Courier** (`courier/`):
+  - Resolves `{{SECRET_REF}}` strictly outside Blood memory, executes HTTP with `Authorization: Bearer` + `Idempotency-Key`, and marks delivery back in `txland`.
+  - `cd courier && go test -v ./...` -> **`PASS`** (proves exact delivery, idempotent rerun with 0 duplicates, `audit_verify` `valid:true count:3`, and **0 raw secret bytes** anywhere in the SQLite DB file).
+- **Suite:** `blood check` (`ok`), `blood test` (`10/10 passed`, `Proof.Proved` intact).
+
+### MCP Tools (10)
+
+`txland_fork`, `txland_kv_get`, `txland_kv_set`, `txland_kv_delete`, `txland_stage_outbox`, `txland_diff`, `txland_commit`, `txland_rollback`, `txland_advance_epoch`, `txland_audit_verify`.

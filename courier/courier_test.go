@@ -91,7 +91,7 @@ func TestCourierDeliversWithZeroSecretInDB(t *testing.T) {
 	defer cancel()
 	vault := map[string]string{secretRef: realSecret}
 
-	n, err := DeliverPending(ctx, txlandBin, dbPath, vault, srv.Client())
+	n, err := DeliverPendingWithOptions(ctx, txlandBin, dbPath, vault, srv.Client(), DeliverOptions{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("DeliverPending failed: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestCourierDeliversWithZeroSecretInDB(t *testing.T) {
 	}
 
 	// Re-running DeliverPending must be idempotent (0 duplicate HTTP calls).
-	n2, err := DeliverPending(ctx, txlandBin, dbPath, vault, srv.Client())
+	n2, err := DeliverPendingWithOptions(ctx, txlandBin, dbPath, vault, srv.Client(), DeliverOptions{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("second DeliverPending failed: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestCourierDryRunSendsZeroHTTPRequests(t *testing.T) {
 		dbPath,
 		map[string]string{secretRef: realSecret},
 		srv.Client(),
-		DeliverOptions{DryRun: true, Out: &buf},
+		DeliverOptions{DryRun: true, AllowInsecureHTTP: true, Out: &buf},
 	)
 	if err != nil {
 		t.Fatalf("dry-run failed: %v", err)
@@ -205,5 +205,110 @@ func TestCourierDryRunSendsZeroHTTPRequests(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), secretRef) {
 		t.Fatalf("expected secret_ref in dry-run plan: %s", buf.String())
+	}
+}
+
+func TestValidateTargetURLBlocksInsecureAndSSRF(t *testing.T) {
+	blocked := []string{
+		"http://example.com/hook",
+		"http://169.254.169.254/latest/meta-data",
+		"https://169.254.169.254/latest/meta-data",
+		"https://127.0.0.1/internal",
+		"https://10.0.0.1/internal",
+		"https://172.16.0.5/internal",
+		"https://192.168.1.1/internal",
+		"https://localhost/admin",
+		"https://[::1]/admin",
+		"file:///etc/passwd",
+	}
+	for _, raw := range blocked {
+		if err := validateTargetURL(raw, false); err == nil {
+			t.Errorf("expected validateTargetURL(%q, false) to fail", raw)
+		}
+	}
+	if err := validateTargetURL("https://api.stripe.com/v1/charges", false); err != nil {
+		t.Errorf("expected public https URL to pass: %v", err)
+	}
+}
+
+func TestRedirectStripsAuthorizationCrossOrigin(t *testing.T) {
+	var seenAuth string
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dest.Close()
+
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL+"/final", http.StatusTemporaryRedirect)
+	}))
+	defer src.Close()
+
+	client := secureHTTPClient(src.Client(), true)
+	req, _ := http.NewRequest(http.MethodPost, src.URL+"/start", nil)
+	req.Header.Set("Authorization", "Bearer top-secret")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if seenAuth != "" {
+		t.Fatalf("SECURITY VIOLATION: Authorization leaked across redirect: %q", seenAuth)
+	}
+}
+
+func TestCourierLargePayloadAndNoHOLBlocking(t *testing.T) {
+	var delivered int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		delivered++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	txlandBin := filepath.Clean("../dist/txland")
+	dbPath := filepath.Join(t.TempDir(), "nohol.db")
+	largeVal := strings.Repeat("x", 90*1024)
+	stageMissing, _ := json.Marshal(map[string]any{
+		"branch_id":       1,
+		"idempotency_key": "miss-1",
+		"method":          "POST",
+		"target_url":      srv.URL + "/miss",
+		"secret_ref":      "{{MISSING_REF}}",
+		"payload_json":    `{"ok":false}`,
+		"cost":            10,
+	})
+	stageBig, _ := json.Marshal(map[string]any{
+		"branch_id":       2,
+		"idempotency_key": "big-1",
+		"method":          "POST",
+		"target_url":      srv.URL + "/big",
+		"secret_ref":      "{{GOOD_REF}}",
+		"payload_json":    `{"blob":"` + largeVal + `"}`,
+		"cost":            10,
+	})
+	runMCPSession(t, txlandBin, dbPath, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"nohol-test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"txland_fork","arguments":{"name":"miss-agent","secret_ref":"{{MISSING_REF}}"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"txland_stage_outbox","arguments":` + string(stageMissing) + `}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"txland_commit","arguments":{"branch_id":1}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"txland_fork","arguments":{"name":"big-agent","secret_ref":"{{GOOD_REF}}"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"txland_stage_outbox","arguments":` + string(stageBig) + `}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"txland_commit","arguments":{"branch_id":2}}}`,
+	})
+
+	n, err := DeliverPendingWithOptions(
+		context.Background(),
+		txlandBin,
+		dbPath,
+		map[string]string{"{{GOOD_REF}}": "secret-good"},
+		srv.Client(),
+		DeliverOptions{AllowInsecureHTTP: true},
+	)
+	if err == nil {
+		t.Fatalf("expected error for missing secret entry")
+	}
+	if n != 1 || delivered != 1 {
+		t.Fatalf("expected second large entry to deliver despite first failing: n=%d delivered=%d err=%v", n, delivered, err)
 	}
 }

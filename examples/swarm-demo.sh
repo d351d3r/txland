@@ -71,8 +71,8 @@ printf "%s\n%s\n%s\n%s\n" \
 
 echo "=== 3. External Go courier delivery (zero secrets in SQLite) ==="
 export TXLAND_VAULT_JSON='{"{{SECRET_STRIPE_A}}":"sk_demo_secret_AAA","{{SECRET_STRIPE_B}}":"sk_demo_secret_BBB","{{SECRET_STRIPE_C}}":"sk_demo_secret_CCC"}'
-"$COURIER" --txland-bin "$TXLAND" --db "$DB" --dry-run
-"$COURIER" --txland-bin "$TXLAND" --db "$DB"
+"$COURIER" --txland-bin "$TXLAND" --db "$DB" --allow-insecure-http --dry-run
+"$COURIER" --txland-bin "$TXLAND" --db "$DB" --allow-insecure-http
 
 echo "=== 4. Status, audit verification, and zero-secret DB proof ==="
 "$TXLAND" --db "$DB" status
